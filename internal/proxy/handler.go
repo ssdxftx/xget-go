@@ -167,6 +167,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// performance-header gate (protocol requests get no perf header).
 	defer func() {
 		if rec := recover(); rec != nil {
+			// http.ErrAbortHandler is the documented way to abort a response
+			// whose status line is already committed: net/http then closes the
+			// connection without logging, so the client sees a reset instead of
+			// a silently short body. It must not be swallowed here.
+			if rec == http.ErrAbortHandler {
+				panic(rec)
+			}
 			log.Printf("panic recovered: %v\n%s", rec, debug.Stack())
 			if !sw.wrote {
 				// The official top-level catch emits
@@ -281,7 +288,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		// The /v2/auth login proxy negotiates registry credentials
 		// for private repositories (full docker login chain).
-		if path == "/v2/auth" || regexpMustMatch(`/^\/cr\/[^/]+\/v2\/auth\/?$/`)(path) {
+		if path == "/v2/auth" || reCRAuthPath.MatchString(path) {
 			h.handleDockerAuth(sw, r, path, traits, localError)
 			log.Printf("%s %s%s → docker-auth", clientIP(r), r.Method, r.URL.RequestURI())
 			return
@@ -331,48 +338,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// from cacheTargetUrl with a __xget_origin marker (port of
 	// shouldVaryCacheByOrigin + cacheTargetUrl). The upstream URL itself
 	// stays clean.
-	cacheURL := targetURL
+	cacheBase := targetURL
 	if !traits.IsProtocol() && shouldVaryCacheByOrigin(key, effectivePath) {
 		sep := "?"
-		if strings.Contains(cacheURL, "?") {
+		if strings.Contains(cacheBase, "?") {
 			sep = "&"
 		}
-		cacheURL += sep + "__xget_origin=" + url.QueryEscape(requestOrigin(r))
+		cacheBase += sep + "__xget_origin=" + url.QueryEscape(requestOrigin(r))
 	}
+	// Accept selects the representation for npm (abbreviated vs full
+	// packument) and PyPI (PEP 691 JSON vs HTML), so it participates in the
+	// cache key exactly like __xget_origin does.
+	if !traits.IsProtocol() {
+		if accept := joinedHeader(r, "Accept"); accept != "" {
+			cacheBase += "\x00accept=" + accept
+		}
+	}
+	slot := newCacheSlot(cacheBase)
+	// The coding class the request asks upstream for decides which bucket the
+	// cached representation lives in (see cacheSlot).
+	encoding := negotiateEncoding(r, key, targetURL)
 
 	// Cache lookup: GET only — the original's allowCacheApi is GET-only,
 	// so HEAD always fetches fresh from the upstream (port of
 	// tryReadCachedResponse: protocol requests, sensitive headers and
 	// non-GET/HEAD never touch the cache).
-	if policy.Cacheable && r.Method == http.MethodGet {
-		if entry := h.store.Get(cache.Key(cacheURL)); entry != nil &&
-			!responseVaryBypassesCache(entry.Header) &&
-			cacheEntryEncodingAcceptable(entry, r) {
-			// Byte-range slicing is only valid for identity-encoded bodies.
-			// A compressed entry (gzip/br/deflate) must not be sliced; skip
-			// the hit and refetch, because Range requests are sent upstream
-			// with Accept-Encoding: identity.
-			if r.Header.Get("Range") == "" || cacheEntrySliceable(entry) {
-				hitMark := "cache_hit"
-				if r.Header.Get("Range") != "" {
-					// A Range request served from a full cached entry mirrors
-					// the official cache_hit_full_content mark.
-					hitMark = "cache_hit_full_content"
-				}
-				if h.serveFromCache(sw, r, entry, mon, hitMark, false) {
-					log.Printf("%s %s%s ← cache [%s] status=%d size=%d",
-						clientIP(r), r.Method, r.URL.RequestURI(), keyOrDash(key), entry.Status, entry.Size)
-					return
-				}
-				// The entry vanished between Get and open: fall through to a
-				// fresh upstream fetch instead of surfacing a 502.
-			}
-		}
+	if policy.Cacheable && r.Method == http.MethodGet && h.serveCacheHit(sw, r, slot, encoding, key, traits, mon) {
+		return
 	}
 	cacheStatus := string(policy.Mode) // edge→edge / bypass / private
 
 	up := h.fetchUpstream(r, v, targetURL, traits, passthrough, key, effectivePath, mon)
-	h.finalize(sw, r, up, v, traits, passthrough, key, effectivePath, targetURL, cacheURL, policy, cacheStatus, start, mon)
+	h.finalize(sw, r, up, v, traits, passthrough, key, effectivePath, targetURL, slot, policy, cacheStatus, start, mon)
 
 	log.Printf("%s %s%s → %s [%s] status=%d attempts=%d fetch_ms=%.1f total_ms=%.1f cache=%s",
 		clientIP(r), r.Method, r.URL.RequestURI(), targetURL, keyOrDash(key),
@@ -380,12 +377,83 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		float64(time.Since(start).Microseconds())/1000.0, cacheStatus)
 }
 
+// cacheSlot holds the two encoding-bucketed cache keys of one request. A
+// response stored with a Content-Encoding lands in the "encoded" bucket and is
+// only ever served to a client that accepts that coding
+// (cacheEntryEncodingAcceptable); identity representations live in the
+// "identity" bucket and are acceptable to every client. Bucketing keeps a
+// compressed entry from being overwritten by an identity fetch of the same URL
+// (and vice versa) while still allowing both populations to hit the cache.
+type cacheSlot struct {
+	idKey  string
+	encKey string
+}
+
+func newCacheSlot(base string) cacheSlot {
+	return cacheSlot{
+		idKey:  cache.Key(base + "\x00ae=identity"),
+		encKey: cache.Key(base + "\x00ae=encoded"),
+	}
+}
+
+// keyFor returns the bucket a response with the given Content-Encoding belongs
+// to.
+func (s cacheSlot) keyFor(contentEncoding string) string {
+	if isIdentityEncoding(contentEncoding) {
+		return s.idKey
+	}
+	return s.encKey
+}
+
+// readKeys lists the buckets to probe for this request, most specific first.
+func (s cacheSlot) readKeys(negotiatedEncoding string) []string {
+	if isIdentityEncoding(negotiatedEncoding) {
+		return []string{s.idKey}
+	}
+	return []string{s.encKey, s.idKey}
+}
+
+// serveCacheHit answers the request from the disk cache when a usable entry
+// exists and reports whether the response was written.
+func (h *Handler) serveCacheHit(w http.ResponseWriter, r *http.Request, slot cacheSlot, encoding, key string, traits Traits, mon *performanceMonitor) bool {
+	for _, cacheKey := range slot.readKeys(encoding) {
+		entry := h.store.Get(cacheKey)
+		if entry == nil || responseVaryBypassesCache(entry.Header) ||
+			!cacheEntryEncodingAcceptable(entry, r) {
+			continue
+		}
+		// Byte-range slicing is only valid for identity-encoded bodies. A
+		// compressed entry must not be sliced, so fall through to the next
+		// bucket (or a fresh upstream fetch).
+		if r.Header.Get("Range") != "" && !cacheEntrySliceable(entry) {
+			continue
+		}
+		hitMark := "cache_hit"
+		if r.Header.Get("Range") != "" {
+			// A Range request served from a full cached entry mirrors the
+			// official cache_hit_full_content mark.
+			hitMark = "cache_hit_full_content"
+		}
+		if h.serveFromCache(w, r, entry, mon, hitMark, false, traits) {
+			log.Printf("%s %s%s ← cache [%s] status=%d size=%d",
+				clientIP(r), r.Method, r.URL.RequestURI(), keyOrDash(key), entry.Status, entry.Size)
+			return true
+		}
+		// The entry vanished between Get and open: try the next bucket, then
+		// fall through to a fresh upstream fetch instead of surfacing a 502.
+		// The official flow logs this as "Cache API unavailable".
+		log.Printf("%s %s%s: cached body unreadable, refetching upstream [%s]",
+			clientIP(r), r.Method, r.URL.RequestURI(), keyOrDash(key))
+	}
+	return false
+}
+
 // finalize writes the upstream (or locally generated) response to the client,
 // port of finalizeResponse: error wrapping (with the private-repository hint
 // for bare docker 401s), text rewriting (pypi/npm/flathub), hop-by-hop
 // stripping, cache-policy Cache-Control headers, disk-cache tee, security +
 // CORS + performance headers and streaming.
-func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamResult, v *view, traits Traits, passthrough bool, key, effectivePath, targetURL, cacheURL string, policy CachePolicy, cacheStatus string, start time.Time, mon *performanceMonitor) {
+func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamResult, v *view, traits Traits, passthrough bool, key, effectivePath, targetURL string, slot cacheSlot, policy CachePolicy, cacheStatus string, start time.Time, mon *performanceMonitor) {
 	resp := up.resp
 	defer func() {
 		if resp.Body != nil {
@@ -527,6 +595,7 @@ func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamR
 	// body to this instance's origin, so the policy downgrades to bypass
 	// (hasOriginBoundRewrite upstream).
 	var cacheWriter *cache.Writer
+	var cacheEntryKey string
 	if !traits.IsProtocol() && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// A sensitive request keeps its private policy even when the PyPI
 		// body is origin-bound; only downgrade a cacheable policy to bypass.
@@ -543,12 +612,12 @@ func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamR
 				hdr.Set("Vary", "Authorization, Cookie")
 			}
 		}
-		if resp.StatusCode == http.StatusOK && r.Method == http.MethodGet && respPolicy.Cacheable &&
-			isIdentityEncoding(hdr.Get("Content-Encoding")) {
-			// The disk cache is keyed by URL only, so it stores identity
-			// representations exclusively; a gzip/br body is streamed but
-			// never shared with clients that did not accept that encoding.
-			cacheWriter = h.store.Begin(cache.Key(cacheURL), resp.StatusCode, hdr, respPolicy.EdgeTTL)
+		if resp.StatusCode == http.StatusOK && r.Method == http.MethodGet && respPolicy.Cacheable {
+			// The entry is filed under the bucket matching the representation
+			// actually stored, so a gzip/br body is only ever served to a
+			// client that accepts that coding (see cacheSlot).
+			cacheEntryKey = slot.keyFor(hdr.Get("Content-Encoding"))
+			cacheWriter = h.store.Begin(cacheEntryKey, resp.StatusCode, hdr, respPolicy.EdgeTTL)
 		}
 		hdr.Set("X-Content-Type-Options", "nosniff")
 		hdr.Set("Accept-Ranges", "bytes")
@@ -568,7 +637,7 @@ func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamR
 	// could not be stored (per-file cap or IO error), replay the spooled full
 	// body as the original 200.
 	if r.Header.Get("Range") != "" && resp.StatusCode == http.StatusOK && cacheWriter != nil {
-		if h.serveRangeAfterFullCache(w, r, bodySrc, cacheWriter, cacheURL, mon) {
+		if h.serveRangeAfterFullCache(w, r, bodySrc, cacheWriter, cacheEntryKey, traits, mon) {
 			return
 		}
 	}
@@ -607,7 +676,7 @@ func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamR
 // stores the full body and re-reads it through the Range header. The body is
 // spooled to a temp file so an over-cap cache entry can still be replayed in
 // full. Returns false only when spooling could not start (body untouched).
-func (h *Handler) serveRangeAfterFullCache(w http.ResponseWriter, r *http.Request, body io.Reader, cw *cache.Writer, cacheURL string, mon *performanceMonitor) bool {
+func (h *Handler) serveRangeAfterFullCache(w http.ResponseWriter, r *http.Request, body io.Reader, cw *cache.Writer, cacheKey string, traits Traits, mon *performanceMonitor) bool {
 	// Bound the spool: a Range request against an upstream that ignores Range
 	// must not be able to fill the temp filesystem with the whole resource.
 	spoolCap := int64(h.cfg.CacheMaxFileMB) << 20
@@ -634,9 +703,23 @@ func (h *Handler) serveRangeAfterFullCache(w http.ResponseWriter, r *http.Reques
 		cw.Commit()
 	}
 
-	if !overCap && copyErr == nil {
-		if entry := h.store.Get(cache.Key(cacheURL)); entry != nil && cacheEntrySliceable(entry) {
-			if h.serveFromCache(w, r, entry, mon, "range_cache_hit_after_full_cache", true) {
+	// A broken upstream stream is unrecoverable whether or not the spool also
+	// ran past its cap: only a prefix of the body was read, so the complete
+	// 200 the client was promised can never be produced. Mirror the rewrite
+	// path's plain-text 500 instead of replaying a truncated body under the
+	// upstream's full Content-Length.
+	if copyErr != nil {
+		clear(w.Header())
+		security.AddSecurityHeaders(w.Header())
+		security.AddCorsHeaders(w.Header(), r, h.cfg.AllowedOrigins, h.cfg.AllowedMethods)
+		h.emitMetrics(w, r, traits, mon)
+		security.WriteError(w, r, "Internal Server Error", http.StatusInternalServerError, false)
+		return true
+	}
+
+	if !overCap {
+		if entry := h.store.Get(cacheKey); entry != nil && cacheEntrySliceable(entry) {
+			if h.serveFromCache(w, r, entry, mon, "range_cache_hit_after_full_cache", true, traits) {
 				return true
 			}
 			// Entry vanished between Get and open: replay the spool below.
@@ -650,21 +733,19 @@ func (h *Handler) serveRangeAfterFullCache(w http.ResponseWriter, r *http.Reques
 			return true
 		}
 		security.AddCorsHeaders(w.Header(), r, h.cfg.AllowedOrigins, h.cfg.AllowedMethods)
-		h.emitMetrics(w, r, Traits{}, mon)
+		h.emitMetrics(w, r, traits, mon)
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.Copy(w, tmp)
-		_, _ = io.Copy(w, body)
-		return true
-	}
-
-	if copyErr != nil {
-		// Upstream broke mid-body: mirror the rewrite path's plain-text 500
-		// instead of replaying a truncated 200 with the full Content-Length.
-		clear(w.Header())
-		security.AddSecurityHeaders(w.Header())
-		security.AddCorsHeaders(w.Header(), r, h.cfg.AllowedOrigins, h.cfg.AllowedMethods)
-		h.emitMetrics(w, r, Traits{}, mon)
-		security.WriteError(w, r, "Internal Server Error", http.StatusInternalServerError, false)
+		if _, err := io.Copy(w, tmp); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		if _, err := io.Copy(w, body); err != nil {
+			// The status line and the upstream's full Content-Length are
+			// already on the wire, so the promised 200 can no longer be
+			// completed. Abort the connection instead of ending the response
+			// cleanly short of its Content-Length.
+			log.Printf("range spool: upstream stream broke after commit: %v", err)
+			panic(http.ErrAbortHandler)
+		}
 		return true
 	}
 
@@ -673,7 +754,7 @@ func (h *Handler) serveRangeAfterFullCache(w http.ResponseWriter, r *http.Reques
 		return true
 	}
 	security.AddCorsHeaders(w.Header(), r, h.cfg.AllowedOrigins, h.cfg.AllowedMethods)
-	h.emitMetrics(w, r, Traits{}, mon)
+	h.emitMetrics(w, r, traits, mon)
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, tmp)
 	return true
@@ -720,11 +801,4 @@ func keyOrDash(k string) string {
 
 func joinMethods(list []string) string {
 	return strings.Join(list, ", ")
-}
-
-// regexpMustMatch compiles a JS-style pattern used once for /v2/auth.
-func regexpMustMatch(pattern string) func(string) bool {
-	re := regexp.MustCompile(`^/cr/[^/]+/v2/auth/?$`)
-	_ = pattern
-	return re.MatchString
 }

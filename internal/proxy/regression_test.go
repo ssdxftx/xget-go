@@ -85,9 +85,8 @@ func gzipString(s string) []byte {
 	return b.Bytes()
 }
 
-// A compressed upstream response is forwarded to a client that accepts it but
-// never stored (the disk cache keeps identity representations only), so a
-// later Range request refetches an identity body and slices it safely.
+// A Range request always asks upstream for identity, so it lands in the
+// identity bucket even when a compressed entry exists, and slices safely.
 func TestCompressedResponseNotCachedRangeSlicesIdentity(t *testing.T) {
 	payload := strings.Repeat("0123456789", 100)
 	compressed := gzipString(payload)

@@ -67,10 +67,28 @@ func cacheEntryEncodingAcceptable(entry *cache.Entry, r *http.Request) bool {
 }
 
 // acceptsEncoding reports whether the Accept-Encoding header explicitly
-// accepts the given coding (or "*").
+// accepts the given coding (or "*"). Entries with an explicit q=0 refusal
+// ("gzip;q=0") are skipped: since v3.0.8 compressed representations are cached
+// and served routinely, so the quality value has to be honoured here too.
 func acceptsEncoding(header, coding string) bool {
 	for _, part := range strings.Split(header, ",") {
-		token := strings.TrimSpace(strings.SplitN(part, ";", 2)[0])
+		fields := strings.Split(part, ";")
+		token := strings.TrimSpace(fields[0])
+		if token == "" {
+			continue
+		}
+		q := 1.0
+		for _, param := range fields[1:] {
+			param = strings.TrimSpace(param)
+			if len(param) > 2 && (param[0] == 'q' || param[0] == 'Q') && param[1] == '=' {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(param[2:]), 64); err == nil {
+					q = v
+				}
+			}
+		}
+		if q <= 0 {
+			continue // explicitly refused
+		}
 		if token == "*" || strings.EqualFold(token, coding) {
 			return true
 		}
@@ -132,7 +150,7 @@ func parseSingleRange(spec string, size int64) (start, end int64, ok bool) {
 // a fresh upstream fetch instead of surfacing a 502. When replaceHeaders is
 // true the current header set is cleared after the body is opened (used by the
 // range-after-full-cache path, which pre-populated headers for the 200).
-func (h *Handler) serveFromCache(w http.ResponseWriter, r *http.Request, entry *cache.Entry, mon *performanceMonitor, hitMark string, replaceHeaders bool) bool {
+func (h *Handler) serveFromCache(w http.ResponseWriter, r *http.Request, entry *cache.Entry, mon *performanceMonitor, hitMark string, replaceHeaders bool, traits Traits) bool {
 	body, bodyStart, err := entry.OpenBody()
 	if err != nil {
 		return false
@@ -158,7 +176,7 @@ func (h *Handler) serveFromCache(w http.ResponseWriter, r *http.Request, entry *
 	if hitMark != "" {
 		mon.mark(hitMark)
 	}
-	h.emitMetrics(w, r, Traits{}, mon)
+	h.emitMetrics(w, r, traits, mon)
 
 	isHEAD := r.Method == http.MethodHead
 

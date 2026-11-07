@@ -12,10 +12,12 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"xget/internal/platform"
 	"xget/internal/security"
@@ -75,6 +77,14 @@ func (authTargetError) Error() string { return "Unsupported registry platform in
 
 var errUnsupportedRegistry error = authTargetError{}
 
+// attemptContext bounds one outbound registry request by TIMEOUT_SECONDS,
+// matching the per-attempt budget fetchUpstream applies. The login proxy talks
+// to the registry and its token service directly, so without this a hung
+// upstream would block the request indefinitely.
+func (h *Handler) attemptContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, time.Duration(h.cfg.TimeoutSecond)*time.Second)
+}
+
 // handleDockerAuth implements the /v2/auth endpoint. localError is the
 // caller's locally-generated-response writer so error replies carry the
 // same global header set as every other response.
@@ -93,7 +103,9 @@ func (h *Handler) handleDockerAuth(w http.ResponseWriter, r *http.Request, path 
 	upstream := platform.Catalog[key]
 
 	// 1. Probe the upstream /v2/ endpoint for its auth challenge.
-	v2req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upstream+"/v2/", nil)
+	probeCtx, probeCancel := h.attemptContext(r.Context())
+	defer probeCancel()
+	v2req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, upstream+"/v2/", nil)
 	if err != nil {
 		// Original: new URL(upstreamUrl + '/v2/') throwing → top-level catch → 500.
 		localError(traits, "Internal Server Error", http.StatusInternalServerError)
@@ -150,7 +162,9 @@ func (h *Handler) handleDockerAuth(w http.ResponseWriter, r *http.Request, path 
 	v2resp.Body.Close()
 
 	// 2. Relay the client's credentials to the upstream token service.
-	treq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, challenge.TokenURL(scope), nil)
+	tokenCtx, tokenCancel := h.attemptContext(r.Context())
+	defer tokenCancel()
+	treq, err := http.NewRequestWithContext(tokenCtx, http.MethodGet, challenge.TokenURL(scope), nil)
 	if err != nil {
 		// Original: new URL(realm) throwing inside fetchToken → top-level
 		// catch → 500.

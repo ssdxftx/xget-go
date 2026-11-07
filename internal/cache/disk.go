@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -149,7 +150,17 @@ func (s *Store) audit() int64 {
 			return nil
 		}
 		bp := s.bodyPath(key, m)
-		if _, statErr := os.Stat(bp); statErr != nil {
+		info, statErr := os.Stat(bp)
+		if statErr != nil {
+			_ = os.Remove(path)
+			_ = os.Remove(bp)
+			return nil
+		}
+		// A body file whose length no longer matches the sidecar (truncated by
+		// a crash, a full disk or an external actor) would be served under the
+		// recorded Content-Length and truncate the client response. Legacy
+		// entries carry a metadata preamble, so their length cannot be compared.
+		if m.Body != "" && info.Size() != m.Size {
 			_ = os.Remove(path)
 			_ = os.Remove(bp)
 			return nil
@@ -210,9 +221,32 @@ func (s *Store) Get(key string) *Entry {
 }
 
 // drop removes an entry's files and subtracts its size from the running total.
+//
+// The sidecar is re-read under the commit lock: between the caller's read and
+// this call another writer may have replaced the entry with a fresh body and
+// sidecar (a refresh of the same URL). Deleting that sidecar would orphan the
+// fresh body forever and subtract a size that is still on disk, so the drop
+// only applies when the sidecar still describes the entry the caller read.
+// The re-check also makes a double drop of one entry (two readers seeing the
+// same expired entry) impossible: the second reader finds no sidecar and
+// returns without touching the total.
 func (s *Store) drop(metaPath, bodyPath string, size int64) {
 	s.evictMu.Lock()
 	defer s.evictMu.Unlock()
+
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return // sidecar already gone: nothing left to drop
+	}
+	var cur meta
+	if json.Unmarshal(raw, &cur) == nil {
+		// A parseable sidecar must still be the one we decided to drop.
+		key := strings.TrimSuffix(filepath.Base(metaPath), ".meta")
+		if cur.Size != size || s.bodyPath(key, cur) != bodyPath {
+			return
+		}
+	}
+
 	_ = os.Remove(metaPath)
 	if bodyPath != "" {
 		_ = os.Remove(bodyPath)
@@ -252,6 +286,9 @@ func (s *Store) Begin(key string, status int, header http.Header, ttlSeconds int
 	}
 	dir := s.shardDir(key)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		// Port of the official "Cache put failed" console.warn: the response
+		// still streams, but the operator needs to see a broken cache dir.
+		log.Printf("cache: cannot create shard dir %s: %v", dir, err)
 		return nil
 	}
 	// Versioned body name: a refresh writes a new file, so readers holding the
@@ -260,6 +297,7 @@ func (s *Store) Begin(key string, status int, header http.Header, ttlSeconds int
 	bodyPath := filepath.Join(dir, bodyName)
 	f, err := os.Create(bodyPath)
 	if err != nil {
+		log.Printf("cache: cannot create body file %s: %v", bodyPath, err)
 		return nil
 	}
 	hdr := http.Header{}
@@ -303,6 +341,10 @@ func (w *Writer) Write(p []byte) (int, error) {
 		n, err := w.f.Write(p)
 		w.size += int64(n)
 		if err != nil {
+			// Port of the official "Cache put failed" console.warn. The
+			// per-file cap above is expected for large objects and stays
+			// silent; a write error is not.
+			log.Printf("cache: body write failed, entry dropped: %v", err)
 			w.disable()
 			return len(p), nil // swallow: the cache must not break the response
 		}
@@ -327,10 +369,12 @@ func (w *Writer) Commit() {
 	}
 	w.done = true
 	if err := w.f.Sync(); err != nil {
+		log.Printf("cache: fsync failed, entry dropped: %v", err)
 		w.teardown()
 		return
 	}
 	if err := w.f.Close(); err != nil {
+		log.Printf("cache: close failed, entry dropped: %v", err)
 		w.f = nil
 		w.teardown()
 		return

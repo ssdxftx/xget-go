@@ -184,7 +184,7 @@ func isMetadataOrIndexPath(plat, effectivePath string) bool {
 	case "npm":
 		return isNpmMetadataPath(effectivePath)
 	case "pypi":
-		return strings.HasPrefix(effectivePath, "/pypi/simple/") || effectivePath == "/pypi/simple"
+		return isPyPISimpleIndexPath(effectivePath)
 	case "maven":
 		return strings.HasSuffix(effectivePath, "/maven-metadata.xml")
 	case "flathub":
@@ -311,7 +311,9 @@ func resolveResponseCachePolicy(base CachePolicy, upstreamHeader http.Header) Ca
 	return base
 }
 
-// CacheControlValue builds the Cache-Control header value.
+// CacheControlValue builds the Cache-Control header value. The TTLs come from
+// the policy itself (browser max-age, shared-cache s-maxage) so the header can
+// never drift from the TTL class that drives disk-cache expiry.
 func (p CachePolicy) CacheControlValue() string {
 	switch {
 	case p.PrivateOnly:
@@ -319,9 +321,9 @@ func (p CachePolicy) CacheControlValue() string {
 	case p.NoStore:
 		return "no-store"
 	case p.Immutable:
-		return "public, max-age=3600, s-maxage=86400, immutable"
+		return "public, max-age=" + itoa(p.BrowserTTL) + ", s-maxage=" + itoa(p.EdgeTTL) + ", immutable"
 	default:
-		return "public, max-age=0, s-maxage=" + itoa(p.EdgeTTL) + ", must-revalidate"
+		return "public, max-age=" + itoa(p.BrowserTTL) + ", s-maxage=" + itoa(p.EdgeTTL) + ", must-revalidate"
 	}
 }
 

@@ -28,7 +28,7 @@ Environment=TIMEOUT_SECONDS=30
 Environment=MAX_RETRIES=3
 Environment=RETRY_DELAY_MS=1000
 Environment=MAX_PATH_LENGTH=2048
-Environment=CACHE_TTL=300
+Environment=CACHE_DURATION=300
 
 Restart=on-failure
 RestartSec=3

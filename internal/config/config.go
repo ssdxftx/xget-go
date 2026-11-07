@@ -4,6 +4,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -47,16 +48,31 @@ func envDefault(key, def string) string {
 	return def
 }
 
+// envInt mirrors the official parseIntegerAtLeast: Number(value) semantics,
+// then "must be an integer >= min". JavaScript's Number() accepts integral
+// floats ("5.0"), exponents ("1e3"), hex/octal/binary prefixes ("0x10",
+// "0o17", "0b101") and leading zeros ("08"), so the port accepts the same
+// spellings instead of silently falling back to the default on strconv.Atoi's
+// stricter grammar. Anything else (NaN, fractions, out-of-range) falls back.
 func envInt(key string, def, min int) int {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		return def
 	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < min {
+	if n, err := strconv.ParseInt(v, 0, 64); err == nil {
+		// Base 0 accepts 0x/0o/0b prefixes but treats a leading 0 as octal,
+		// so "08" fails here and is retried as a decimal float below.
+		if n >= int64(min) && n <= math.MaxInt32 {
+			return int(n)
+		}
 		return def
 	}
-	return n
+	if f, err := strconv.ParseFloat(v, 64); err == nil &&
+		f == math.Trunc(f) && !math.IsInf(f, 0) &&
+		f >= float64(min) && f <= math.MaxInt32 {
+		return int(f)
+	}
+	return def
 }
 
 func envList(key, def string) []string {

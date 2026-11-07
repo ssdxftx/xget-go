@@ -24,13 +24,36 @@ type view struct {
 
 func newView(r *http.Request) *view {
 	return &view{
-		Path:        r.URL.EscapedPath(),
+		Path:        dropDotSegments(r.URL.EscapedPath()),
 		RawPath:     r.URL.RawPath,
 		Query:       r.URL.Query(),
 		UserAgent:   r.Header.Get("User-Agent"),
 		Accept:      r.Header.Get("Accept"),
 		ContentType: r.Header.Get("Content-Type"),
 	}
+}
+
+// dropDotSegments removes "." path segments, mirroring the WHATWG URL
+// normalization the Workers runtime performs before the official handler runs
+// ("/gh/a/./b" reaches it as "/gh/a/b"). ".." is deliberately left untouched:
+// hasPathTraversal rejects it with a 400 instead of resolving it outside the
+// requested prefix, which is the documented safer deviation.
+func dropDotSegments(path string) string {
+	if !strings.Contains(path, "/.") {
+		return path
+	}
+	parts := strings.Split(path, "/")
+	out := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "." {
+			continue
+		}
+		out = append(out, seg)
+	}
+	if joined := strings.Join(out, "/"); joined != "" {
+		return joined
+	}
+	return "/"
 }
 
 // Traits describes protocol-specific request shapes.

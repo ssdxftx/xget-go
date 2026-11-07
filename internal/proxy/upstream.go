@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -109,7 +110,15 @@ func (b *bodyProvider) get() (io.ReadCloser, bool) {
 	return nil, true
 }
 
+// replayable reports whether the body can be attached to MORE than one
+// attempt. A streamed (oversized) body cannot.
 func (b *bodyProvider) replayable() bool { return b == nil || b.buf != nil || b.stream == nil }
+
+// hasBody reports whether a body can still be produced for one more request.
+// Unlike replayable it stays false after a streamed body has been consumed,
+// which is what a retry/replay path must check: get() would silently return
+// an empty body and corrupt the request (see dockerAnonymousRetry).
+func (b *bodyProvider) hasBody() bool { return b == nil || b.buf != nil || b.stream != nil }
 
 // captureBody buffers small incoming bodies for replay, or switches to
 // single-shot streaming for oversized ones (re-aggregating the probe bytes
@@ -169,6 +178,47 @@ func configureGitDefaults(h http.Header, in *http.Request, v *view, traits Trait
 	}
 }
 
+// joinedHeader renders a (possibly repeated) request header as the single
+// comma-separated value the upstream should receive, preserving every field
+// value instead of only the first one Header.Get would return.
+func joinedHeader(in *http.Request, name string) string {
+	values := in.Header.Values(name)
+	switch len(values) {
+	case 0:
+		return ""
+	case 1:
+		return strings.TrimSpace(values[0])
+	}
+	parts := make([]string, 0, len(values))
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			parts = append(parts, v)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// negotiateEncoding resolves the Accept-Encoding value sent upstream for the
+// standard acceleration profile. It is shared with the cache-key logic so a
+// cached representation is always stored and looked up under the same coding
+// class the request asked for.
+func negotiateEncoding(in *http.Request, plat, targetURL string) string {
+	enc := joinedHeader(in, "Accept-Encoding")
+	if enc == "" {
+		enc = "identity"
+	}
+	// Range slicing and media downloads need a byte-addressable body.
+	if in.Header.Get("Range") != "" || mediaFilePattern.MatchString(targetURL) {
+		enc = "identity"
+	}
+	if mayRewritePlatform(plat) {
+		// Rewritable metadata must arrive plain-text: the stdlib has no
+		// brotli decoder and rewrites run on the raw body.
+		enc = "identity"
+	}
+	return enc
+}
+
 // buildHeaders constructs upstream request headers for one attempt.
 // in supplies the incoming request; v its pre-parsed view; traits the
 // detected protocol traits used to pick defaults.
@@ -202,30 +252,25 @@ func buildHeaders(in *http.Request, v *view, passthrough bool, targetURL string,
 
 	// Standard acceleration profile (mirrors createFetchOptions). The client's
 	// Accept-Encoding is honoured: a client that only accepts identity must
-	// never receive a gzip/br body. The disk cache stores identity
-	// representations only (see finalize), so the URL-only cache stays safe.
+	// never receive a gzip/br body. The disk cache buckets entries by coding
+	// class, so a compressed representation is only ever served to a client
+	// that accepts it (see cacheSlot).
 	h.Set("User-Agent", "Wget/1.21.3")
-	enc := strings.TrimSpace(in.Header.Get("Accept-Encoding"))
-	if enc == "" {
-		enc = "identity"
+	h.Set("Accept-Encoding", negotiateEncoding(in, plat, targetURL))
+	// Registries such as ghcr.io reject manifest requests without content-type
+	// negotiation, and npm/pip rely on Accept to pick the representation
+	// (abbreviated packument / PEP 691 JSON index), so the client's Accept must
+	// reach the upstream — same as the official createFetchOptions.
+	if accept := joinedHeader(in, "Accept"); accept != "" {
+		h.Set("Accept", accept)
 	}
-	rangeHeader := in.Header.Get("Range")
-	if rangeHeader != "" || mediaFilePattern.MatchString(targetURL) {
-		enc = "identity"
-	}
-	if mayRewritePlatform(plat) {
-		// Rewritable metadata must arrive plain-text: the stdlib has no
-		// brotli decoder and rewrites run on the raw body.
-		enc = "identity"
-	}
-	h.Set("Accept-Encoding", enc)
 	if origin := in.Header.Get("Origin"); origin != "" {
 		h.Set("Origin", origin)
 	}
 	if auth := in.Header.Get("Authorization"); auth != "" {
 		h.Set("Authorization", auth)
 	}
-	if rangeHeader != "" {
+	if rangeHeader := in.Header.Get("Range"); rangeHeader != "" {
 		h.Set("Range", rangeHeader)
 	}
 	return h
@@ -240,7 +285,7 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 
 	body, err := captureBody(in)
 	if err != nil {
-		return localTextResult(in.Context(), "Invalid request body", http.StatusBadRequest)
+		return localTextResult("Invalid request body", http.StatusBadRequest)
 	}
 
 	client := h.client
@@ -266,7 +311,7 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 		bodyRc, _ := body.get()
 		req, err := http.NewRequestWithContext(in.Context(), in.Method, targetURL, bodyRc)
 		if err != nil {
-			return localTextResult(in.Context(), "Invalid upstream request", http.StatusBadRequest)
+			return localTextResult("Invalid upstream request", http.StatusBadRequest)
 		}
 		if bodyRc != nil && body != nil && body.buf != nil {
 			req.ContentLength = int64(len(body.buf))
@@ -289,10 +334,10 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 			timer.Stop()
 			cancel()
 			if timerFired.Load() {
-				return localTextResult(in.Context(), "Request timeout", http.StatusRequestTimeout)
+				return localTextResult("Request timeout", http.StatusRequestTimeout)
 			}
 			if in.Context().Err() != nil {
-				return localTextResult(in.Context(), "Client disconnected", http.StatusBadGateway)
+				return localTextResult("Client disconnected", http.StatusBadGateway)
 			}
 			// Transport-level failure → backoff and retry; a failure on
 			// the FINAL attempt collapses to the same 502 the original
@@ -302,7 +347,7 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 				time.Sleep(time.Duration(h.cfg.RetryDelayMs*(attempt+1)) * time.Millisecond)
 				continue
 			}
-			return localTextResult(in.Context(), "Upstream request failed", http.StatusBadGateway)
+			return localTextResult("Upstream request failed", http.StatusBadGateway)
 		}
 
 		// Headers arrived in time; detach streaming from the timer.
@@ -310,7 +355,7 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 		if attemptCtx.Err() != nil { // timer fired in the race window
 			r.Body.Close()
 			cancel()
-			return localTextResult(in.Context(), "Request timeout", http.StatusRequestTimeout)
+			return localTextResult("Request timeout", http.StatusRequestTimeout)
 		}
 		r.Body = &cancelBody{ReadCloser: r.Body, cancel: cancel}
 
@@ -323,7 +368,7 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 			// TIMEOUT_SECONDS budget as the original fetch.
 			r, redirFailed, redirTimedOut = h.followDockerRedirectTimed(in.Context(), attemptDeadline, r, baseHeaders, body)
 			if redirTimedOut {
-				return localTextResult(in.Context(), "Request timeout", http.StatusRequestTimeout)
+				return localTextResult("Request timeout", http.StatusRequestTimeout)
 			}
 			if redirFailed {
 				// Same contract as a fetch exception while chasing a
@@ -332,7 +377,7 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 					time.Sleep(time.Duration(h.cfg.RetryDelayMs*(attempt+1)) * time.Millisecond)
 					continue
 				}
-				return localTextResult(in.Context(), "Upstream request failed", http.StatusBadGateway)
+				return localTextResult("Upstream request failed", http.StatusBadGateway)
 			}
 		}
 
@@ -382,9 +427,9 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 	if resp == nil {
 		if transportFailed {
 			// Mirror the original 502 for exhausted transport-level retries.
-			return localTextResult(in.Context(), "Upstream request failed", http.StatusBadGateway)
+			return localTextResult("Upstream request failed", http.StatusBadGateway)
 		}
-		return localTextResult(in.Context(), "No response received after all retry attempts", http.StatusInternalServerError)
+		return localTextResult("No response received after all retry attempts", http.StatusInternalServerError)
 	}
 
 	return &upstreamResult{
@@ -395,7 +440,7 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 	}
 }
 
-func localTextResult(_ context.Context, msg string, status int) *upstreamResult {
+func localTextResult(msg string, status int) *upstreamResult {
 	return &upstreamResult{
 		resp:     security.BuildErrorResponse(msg, status, false),
 		local:    true,
@@ -433,6 +478,15 @@ func (h *Handler) followDockerRedirect(ctx context.Context, resp *http.Response,
 	if err != nil {
 		return resp, false
 	}
+	// A streamed (oversized) body has already been consumed by the original
+	// attempt; re-issuing the redirect without it would silently corrupt the
+	// upload. Fail the follow instead, so the caller retries or reports a 502
+	// — the contract the official implementation gets when fetch() throws on
+	// an already-used ReadableStream.
+	if body != nil && !body.hasBody() {
+		resp.Body.Close()
+		return nil, true
+	}
 	resp.Body.Close()
 
 	hdr := headers.Clone()
@@ -465,6 +519,9 @@ func (h *Handler) followDockerRedirectTimed(parent context.Context, deadline tim
 		remaining = time.Duration(h.cfg.TimeoutSecond) * time.Second
 	}
 	if remaining <= 0 {
+		// The attempt budget is exhausted before the redirect can be followed;
+		// the 3xx body still belongs to this attempt and must be released.
+		resp.Body.Close()
 		return nil, true, true
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -498,18 +555,31 @@ func (h *Handler) followDockerRedirectTimed(parent context.Context, deadline tim
 func (h *Handler) dockerAnonymousRetry(ctx context.Context, deadline time.Time, targetURL, key, effectivePath string,
 	headers http.Header, body *bodyProvider, challenge *http.Response, r *http.Request) *http.Response {
 
-	deny := func() *http.Response {
+	// deny abandons the anonymous retry: it records why (the official flow
+	// warns with "Token fetch failed") and answers with the synthesized 401
+	// challenge that routes the client through /cr/<reg>/v2/auth.
+	deny := func(reason string) *http.Response {
+		log.Printf("docker auth: anonymous retry for %s abandoned: %s", keyOrDash(key), reason)
 		challenge.Body.Close()
 		return responseUnauthorized(r, key)
 	}
 
 	authStr := challenge.Header.Get("WWW-Authenticate")
 	if authStr == "" {
-		return deny()
+		return deny("no WWW-Authenticate challenge")
+	}
+	// A body that was streamed (over maxBodyBuffer) has already been consumed
+	// by the challenged attempt: body.get() would hand back an empty reader and
+	// the registry would receive a bodyless retry (silent data corruption on
+	// docker push). Fail closed with the synthesized 401 challenge, which is
+	// exactly what the official implementation does when the reused
+	// ReadableStream throws.
+	if body != nil && !body.hasBody() {
+		return deny("request body already streamed, cannot replay")
 	}
 	ch, err := platform.ParseAuthenticate(authStr)
 	if err != nil {
-		return deny()
+		return deny(fmt.Sprintf("malformed challenge: %v", err))
 	}
 	scope := platform.ScopeFromPath(key, effectivePath)
 
@@ -522,19 +592,19 @@ func (h *Handler) dockerAnonymousRetry(ctx context.Context, deadline time.Time, 
 	defer tokenCancel()
 	treq, err := http.NewRequestWithContext(tokenCtx, http.MethodGet, ch.TokenURL(scope), nil)
 	if err != nil {
-		return deny()
+		return deny(fmt.Sprintf("invalid token URL: %v", err))
 	}
 	tres, err := h.client.Do(treq)
 	if err != nil {
-		return deny()
+		return deny(fmt.Sprintf("token fetch failed: %v", err))
 	}
 	defer tres.Body.Close()
 	if tres.StatusCode < 200 || tres.StatusCode >= 300 {
-		return deny() // official: tokenResponse.ok — any 2xx
+		return deny(fmt.Sprintf("token service returned %d", tres.StatusCode)) // official: tokenResponse.ok — any 2xx
 	}
 	token := readRegistryToken(tres.Body)
 	if token == "" {
-		return deny()
+		return deny("token response carried no usable token")
 	}
 
 	hdr := headers.Clone()
@@ -544,7 +614,7 @@ func (h *Handler) dockerAnonymousRetry(ctx context.Context, deadline time.Time, 
 	// the original fetch options into the retry).
 	req, err := http.NewRequestWithContext(ctx, r.Method, targetURL, bodyRc)
 	if err != nil {
-		return deny()
+		return deny(fmt.Sprintf("invalid retry request: %v", err))
 	}
 	if bodyRc != nil && body != nil && body.buf != nil {
 		req.ContentLength = int64(len(body.buf))
@@ -559,7 +629,7 @@ func (h *Handler) dockerAnonymousRetry(ctx context.Context, deadline time.Time, 
 		remaining = time.Duration(h.cfg.TimeoutSecond) * time.Second
 	}
 	if remaining <= 0 {
-		return deny()
+		return deny("attempt deadline exhausted before the retry")
 	}
 	retryCtx, retryCancel := context.WithCancel(ctx)
 	var retryFired atomic.Bool
@@ -571,12 +641,12 @@ func (h *Handler) dockerAnonymousRetry(ctx context.Context, deadline time.Time, 
 	retryTimer.Stop()
 	if err != nil {
 		retryCancel()
-		return deny()
+		return deny(fmt.Sprintf("retry fetch failed: %v", err))
 	}
 	if retryFired.Load() || retryCtx.Err() != nil {
 		retryResp.Body.Close()
 		retryCancel()
-		return deny()
+		return deny("retry fetch timed out")
 	}
 	retryResp.Body = &cancelBody{ReadCloser: retryResp.Body, cancel: retryCancel}
 
@@ -584,7 +654,7 @@ func (h *Handler) dockerAnonymousRetry(ctx context.Context, deadline time.Time, 
 		var redirFailed bool
 		retryResp, redirFailed, _ = h.followDockerRedirectTimed(ctx, deadline, retryResp, hdr, body)
 		if redirFailed {
-			return deny()
+			return deny("retry redirect failed")
 		}
 	}
 	if retryResp.StatusCode >= 200 && retryResp.StatusCode < 300 {
@@ -593,7 +663,7 @@ func (h *Handler) dockerAnonymousRetry(ctx context.Context, deadline time.Time, 
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(retryResp.Body, 64<<10))
 	retryResp.Body.Close()
-	return deny()
+	return deny(fmt.Sprintf("retry returned %d", retryResp.StatusCode))
 }
 
 // readRegistryToken extracts token/access_token from a registry token

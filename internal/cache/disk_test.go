@@ -222,4 +222,95 @@ func TestConcurrentCacheAccess(t *testing.T) {
 	if got := actualTotal(t, s); got != s.total {
 		t.Fatalf("actual total = %d, accounting = %d", got, s.total)
 	}
+	// Every body file must still be referenced by a sidecar: a stale reader
+	// deleting a freshly refreshed entry used to orphan its body here.
+	if bodies, metas := countBodies(t, s), countMetas(t, s); bodies != metas {
+		t.Fatalf("body files = %d, sidecars = %d (orphaned bodies leaked)", bodies, metas)
+	}
+}
+
+func countMetas(t *testing.T, s *Store) int {
+	t.Helper()
+	n := 0
+	_ = filepath.WalkDir(s.dir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".meta") {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
+// A stale reader must never delete an entry that a concurrent refresh just
+// replaced: the sidecar re-check in drop() keeps the fresh body and keeps the
+// accounting equal to what is on disk. Before that check this sequence
+// removed the new sidecar, orphaned its body and under-counted the budget.
+func TestStaleDropKeepsRefreshedEntry(t *testing.T) {
+	s := Open(t.TempDir(), 16, 8)
+	key := Key("refresh")
+	first := bytes.Repeat([]byte("a"), 1024)
+	writeEntry(t, s, key, first, 300)
+
+	stale := s.Get(key)
+	if stale == nil {
+		t.Fatalf("entry missing after the first write")
+	}
+
+	// A refresh replaces body + sidecar while the stale reader still holds the
+	// previous body path.
+	second := bytes.Repeat([]byte("b"), 2048)
+	writeEntry(t, s, key, second, 300)
+
+	// The stale reader now notices its body vanished and reports the entry
+	// (Get's "body missing" branch).
+	s.drop(s.metaPath(key), stale.Body, stale.Size)
+
+	e := s.Get(key)
+	if e == nil {
+		t.Fatalf("drop removed a freshly committed entry")
+	}
+	if e.Size != int64(len(second)) {
+		t.Fatalf("size = %d, want %d", e.Size, len(second))
+	}
+	if got, want := s.total, int64(len(second)); got != want {
+		t.Fatalf("total = %d, want %d", got, want)
+	}
+	if n := countBodies(t, s); n != 1 {
+		t.Fatalf("body files = %d, want 1", n)
+	}
+}
+
+// Two readers racing on the same expired entry must subtract its size once.
+// A second, unrelated entry keeps the total above zero so the clamp cannot
+// hide a double subtraction.
+func TestDoubleDropSubtractsOnce(t *testing.T) {
+	s := Open(t.TempDir(), 16, 8)
+	key := Key("expiring")
+	body := []byte("0123456789")
+	writeEntry(t, s, key, body, 300)
+	other := Key("other")
+	otherBody := bytes.Repeat([]byte("z"), 20)
+	writeEntry(t, s, other, otherBody, 300)
+
+	e := s.Get(key)
+	if e == nil {
+		t.Fatalf("entry missing")
+	}
+	want := int64(len(body) + len(otherBody))
+	if s.total != want {
+		t.Fatalf("total = %d, want %d", s.total, want)
+	}
+
+	s.drop(s.metaPath(key), e.Body, e.Size)
+	s.drop(s.metaPath(key), e.Body, e.Size) // second reader, same entry
+
+	if s.total != int64(len(otherBody)) {
+		t.Fatalf("total after double drop = %d, want %d", s.total, len(otherBody))
+	}
+	if _, err := os.Stat(e.Body); !os.IsNotExist(err) {
+		t.Fatalf("dropped body still on disk (stat err = %v)", err)
+	}
+	if n := countBodies(t, s); n != 1 {
+		t.Fatalf("body files = %d, want 1 (the unrelated entry)", n)
+	}
 }

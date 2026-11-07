@@ -268,7 +268,7 @@ func TestServeFromCacheMissingBodyReturnsFalse(t *testing.T) {
 	entry := &cache.Entry{Status: http.StatusOK, Header: http.Header{}, Body: "/nonexistent/xget-body", Size: 10}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/gist/x", nil)
-	if h.serveFromCache(rec, req, entry, newPerformanceMonitor(), "cache_hit", false) {
+	if h.serveFromCache(rec, req, entry, newPerformanceMonitor(), "cache_hit", false, Traits{}) {
 		t.Fatalf("serveFromCache returned true for a missing body")
 	}
 	if rec.Body.Len() != 0 {
@@ -340,9 +340,10 @@ func TestStandardRequestHonorsAcceptEncoding(t *testing.T) {
 	}
 }
 
-// A compressed upstream response is forwarded but never stored: the URL-only
-// disk cache keeps identity representations only.
-func TestCompressedResponseIsNotCached(t *testing.T) {
+// A compressed upstream response is stored in the "encoded" cache bucket and
+// never handed to an identity client; that client refetches and lands in the
+// identity bucket (see cacheSlot).
+func TestCompressedResponseCachedInEncodedBucket(t *testing.T) {
 	hits := 0
 	h := testHandler(t, func() *http.ServeMux {
 		m := http.NewServeMux()
@@ -395,6 +396,17 @@ func TestCacheEntryEncodingAcceptable(t *testing.T) {
 	plainEntry := &cache.Entry{Header: http.Header{}}
 	if !cacheEntryEncodingAcceptable(plainEntry, identityReq) {
 		t.Fatal("identity entry rejected for an identity client")
+	}
+	// An explicit q=0 refusal must not be treated as acceptance.
+	refused := httptest.NewRequest("GET", "/", nil)
+	refused.Header.Set("Accept-Encoding", "gzip;q=0, deflate")
+	if cacheEntryEncodingAcceptable(gzipEntry, refused) {
+		t.Fatal("gzip entry served to a client that refused gzip with q=0")
+	}
+	weighted := httptest.NewRequest("GET", "/", nil)
+	weighted.Header.Set("Accept-Encoding", "gzip;q=0.8, br")
+	if !cacheEntryEncodingAcceptable(gzipEntry, weighted) {
+		t.Fatal("gzip entry rejected despite a positive q value")
 	}
 }
 

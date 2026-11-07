@@ -4,7 +4,7 @@
 
 Xget-Go 将 Xget 的核心加速能力编译为一个 **约 6 MB 的静态单文件**：不依赖 Node.js、workerd 或任何运行时，拷贝到服务器即可运行。它为代码托管平台、AI 模型仓库、包管理器和容器镜像仓库提供统一的下载/拉取加速入口，**URL 结构与官方 Xget 完全同构**，客户端配置可直接沿用官方生态的既有约定。
 
-当前版本：**v3.0.7**（对齐上游 `0595fad`）。
+当前版本：**v3.0.8**（对齐上游 `1ce9645`）。
 
 核心亮点：
 
@@ -65,6 +65,7 @@ v2.0.0 起能力与官方目录**完全对齐**：平台前缀全量一致，官
 v3.0.5 修复第五轮审计发现的 8 处运行时缺陷：Docker 直连 3xx（无 401 前置）因重定向请求复用了已被 `cancelBody.Close` 取消的 per-attempt context 而必然 502；匿名 token 重试后重定向跟随失败未检查失败标志导致空指针 panic（应为合成 401）；SSE/AI 流式响应缺少 Flush 导致整体缓冲到响应结束；压缩（gzip/br）缓存条目被 Range 请求按字节切片产生损坏的 206；缓存 416 响应沿用完整资源的陈旧 Content-Length；Range-after-full-cache 的超限回退分支丢失 CORS 头；改写读取上游 body 失败时静默返回截断内容（改为官方语义的纯文本 500）；HEAD 访问 PyPI 索引的 Cache-Control 对齐官方 `no-store`。同时补齐 `cache_hit_full_content` mark、错误响应显式 `Content-Length`，并将超时标志改为 `atomic.Bool`，新增 7 项回归测试。
 v3.0.6 完成第六轮审计与修复，重点在自研磁盘缓存与运行时边角：缓存容量计量改为增量维护、超预算时按磁盘重算，修复覆盖写重复计数与过期条目不扣减导致的过度驱逐；对上游 `Vary`（如 `Vary: Origin`）直接旁路，避免 URL 键跨来源串味；缓存 body 改为版本化文件 + 原子 meta，修复并发读写/覆盖时的条目不一致与命中后 body 消失返回 502 的问题；Range-after-full-cache 的临时落盘加上限（超限改流式回放完整 200），消除磁盘耗尽风险；Docker 重定向、匿名 token 重试与 HEAD 长度探测补回 `TIMEOUT_SECONDS`；错误体按 `Content-Encoding` 解压后再进入 JSON 契约；敏感 PyPI 请求保留 `private, no-store` + `Vary`；请求体缓冲上限从 32MB 降到 1MB；`X-Forwarded-Proto` 仅接受 http/https；并修复空 200 不缓存、`bytes=-0` 未返回 416、字面量平台键被错误切片、非法 UTF-8 百分号序列未拒绝、非协议 304 被错误包装等边界。新增缓存与代理回归测试（含并发 `-race`）。
 v3.0.7 修复第七轮审计发现的编码协商问题：标准请求此前固定向上游请求 `gzip, deflate, br` 并把压缩体原样转发，导致显式声明 `Accept-Encoding: identity` 的客户端仍收到 gzip 字节，且磁盘缓存会把压缩表示命中给不支持该编码的客户端；现在按客户端 `Accept-Encoding` 向上游协商（缺省 `identity`），磁盘缓存只写入 identity 表示，命中时校验编码兼容性，旧压缩条目仅返回给显式支持该编码的客户端。同时为非协议 304 补回安全响应头、让 HEAD 长度探测与 Docker 重定向/匿名 token 重试复用同一个 attempt 截止时间、把不可变制品判定改为解析目标 URL 的 path、对齐 registry token 空字符串语义，并修正 README 的 AI 推理数量（29 家）与 `.gitignore` 的默认缓存目录。
+v3.0.8 修复第八轮审查发现的 5 处缺陷：标准请求此前**完全不转发客户端 `Accept`**（官方 `createFetchOptions` 特意转发并注明 registry 需要内容协商），导致 npm 拿不到 corgi 精简元数据、PyPI JSON 索引降级为 HTML——现已转发并纳入缓存键；v3.0.7 的编码协商使**压缩响应永不入缓存**，而浏览器/pip/npm/maven 都会发 `Accept-Encoding`，磁盘缓存对这批客户端命中率趋近于零——现改为按编码桶分键（identity / encoded），压缩条目只返回给显式接受该编码的客户端；Docker 401 匿名重试在请求体超过 1 MiB（流式单发）时会**静默丢体重发**，现改为与官方一致的 fail-closed（返回指向本实例的合成 401）；`/v2/auth` 登录链的 registry 探测与 token 交换**未受 `TIMEOUT_SECONDS` 约束**，上游挂起会永久阻塞，现与其它出站请求共用同一超时预算；Range 全量落盘的超限回退分支在上游断流时会返回 `200` + 完整 `Content-Length` 的截断响应，现在提交状态码前失败返回纯文本 500、提交后失败则以 `http.ErrAbortHandler` 中断连接（客户端得到明确的重置而非静默短包）；第九轮与上游源码复核又发现，转发 `Accept` 会让上游返回**协商后的媒体类型**，而官方的改写门槛只认字面量 `application/json` / `text/html`——npm 精简元数据（`application/vnd.npm.install-v1+json`，`npm install` 的默认请求）与 PyPI PEP 691 索引（`application/vnd.pypi.simple.v1+json`）因此**整篇漏改写**，返回体里的下载 URL 直指 `registry.npmjs.org` / `files.pythonhosted.org`，安装请求全部绕过本实例，现按 JSON/HTML 语义匹配（含 `+json`、`+html` 后缀与 `;charset` 参数）修复，且 JSON 放宽只作用于 PyPI 的 simple 索引（`/pypi/pypi/<pkg>/json` 这类遗留 JSON API 仍按官方行为不改写、按 `CACHE_DURATION` 缓存）。同时清理：`CacheControlValue` 改用策略字段而非硬编码 TTL、缓存启动审计校验 body 文件长度、移除 `regexpMustMatch` 死参数与 `localTextResult` 未用参数、systemd 单元改用 `CACHE_DURATION`、`build.sh` 不再回落到开发者本机 Go 路径；并按复核清单补齐三处与官方仍有差距的细节：`./` 点段在进入处理器前按 WHATWG 规则消解（`..` 仍拒绝，安全语义不变）、数值型环境变量改用官方 `Number()` 语义解析（`5.0`/`1e3`/`0x10` 不再被误判为非法而回退默认值）、缓存与匿名 token 的失败路径补上官方 `console.warn` 等价的告警日志（响应不受影响，仅提升可运维性）；另外在并发压测中挖出并修掉一处磁盘缓存竞态：`Get` 判定"body 缺失"后调用的 `drop` 会无条件删除侧车，若同一 URL 的刷新恰好在这期间完成，被删掉的就是**新**侧车——条目凭空消失、新 body 永久成为孤儿、容量统计被多减（缓存可突破 `CACHE_MAX_MB`），现改为在提交锁内重读侧车并校验 size 与 body 路径一致才删除，同时消灭了"两个读者各扣一次容量"的重复扣减。新增 19 项回归测试锁死上述契约。
 
 
 | 能力 | 官方版 (Workers) | 本移植版 |
@@ -89,9 +90,14 @@ v3.0.7 修复第七轮审计发现的编码协商问题：标准请求此前固�
 
 其余运行时层差异（官方源码语义已对齐，差异来自 Go 标准库与 Cloudflare Workers 运行时的能力边界）：
 
-- **URL 点段归一化**：Cloudflare/Node 在请求进入 Worker 之前就把 `/gh/../etc/passwd`、`/gh/%2e%2e/etc/passwd` 归一化为 `/etc/passwd`，官方因此落到 302 首页；Go 收到原始路径，按官方 `validateRequest` 的原始路径检查返回 400 `Invalid path`。直接以原始 URL 调用官方 `validateRequest` 同样返回 400，且官方测试仅要求明文 `..` 不得 500、编码穿越必须 400。
-- **`Accept-Encoding`**：标准请求按客户端 `Accept-Encoding` 向上游协商（缺省 `identity`），压缩体与 `Content-Encoding` 原样转发，客户端只会收到自己声明支持的编码。可改写平台（PyPI 索引 / npm 元数据 / Flatpak 描述文件）与带 `Range` 的请求强制 `identity`：前者保证改写基于明文（Go 标准库没有 brotli 解码器），后者避免压缩体被按字节切片。磁盘缓存只写入 identity 表示，命中时对任意客户端安全；压缩响应不入缓存。
+- **URL 点段归一化**：`./` 段在进入处理器前按 WHATWG 规则消解（`/gh/a/./b` → `/gh/a/b`，与官方一致，缓存键与改写判定同样基于消解后的路径）。`..` / `%2e%2e` 则**刻意不做解析**：按官方 `validateRequest` 的原始路径检查返回 400 `Invalid path`，而 Cloudflare/Node 会在请求进入 Worker 之前就把 `/gh/../etc/passwd`、`/gh/%2e%2e/etc/passwd` 归一化为 `/etc/passwd`（官方因此落到 302 首页）。解析穿越会让 `..` 逃出平台前缀，本移植版选择拒绝；官方测试也只要求明文 `..` 不得 500、编码穿越必须 400。
+- **`Accept-Encoding`**：标准请求按客户端 `Accept-Encoding` 向上游协商（缺省 `identity`），压缩体与 `Content-Encoding` 原样转发，客户端只会收到自己声明支持的编码。可改写平台（PyPI 索引 / npm 元数据 / Flatpak 描述文件）与带 `Range` 的请求强制 `identity`：前者保证改写基于明文（Go 标准库没有 brotli 解码器），后者避免压缩体被按字节切片。磁盘缓存按**编码桶**分键（`identity` / `encoded`），压缩条目只返回给显式接受该编码的客户端（见[缓存分级策略](#缓存分级策略)）。
+- **`Accept`**：与官方 `createFetchOptions` 一致，标准请求会把客户端 `Accept` 转发上游（npm 的 corgi 精简元数据、PyPI 的 PEP 691 JSON 索引都依赖它做内容协商），并纳入缓存键参与分桶，避免不同表示串味。
+- **改写门槛按协商后的媒体类型判定**：转发 `Accept` 后上游会返回 `application/vnd.npm.install-v1+json`（npm 精简元数据）与 `application/vnd.pypi.simple.v1+json` / `+html`（PEP 691 索引），官方 `shouldRewriteTextResponse` 只匹配字面量 `application/json` / `text/html`，这几种表示会**整篇漏改写**（下载 URL 直指上游、绕过本实例）。本移植版按 JSON/HTML 语义匹配（含 `+json`、`+html` 后缀与 `;charset` 参数），因此 `npm install`、`pip install` 的默认请求同样改写。JSON 放宽**只作用于 PyPI 的 simple 索引**（`/pypi/simple/*`）：`/pypi/pypi/<pkg>/json` 这类遗留 JSON API 保持官方行为（不改写、按 `CACHE_DURATION` 缓存），否则会连带把它降级成 `no-store`。此处**有意偏离官方**：官方该缺陷自 #359 转发 `Accept` 起即可触发。
+- **元数据改写上限 32 MiB**：超过上限的响应原样透传（不改写、不截断）。官方无上限但会把整个响应读入内存，在 Workers 的 128 MiB 限制下同样会失败。
 - **HEAD + 可改写平台**：官方对 HEAD 响应也会执行改写，`response.text()` 为空导致 `Content-Length: 0`；本移植版跳过 HEAD 改写，保留上游长度，避免把真实长度抹成 0。
+- **预检响应的 `Access-Control-Allow-Methods`**：官方在预检分支写入协议放宽后的方法集（`POST`/`PUT`/`PATCH` 等），但收尾的 `addCorsHeaders` 会把它覆盖回配置列表（默认 `GET, HEAD`），实测 `OPTIONS /ip/openai/...` 的 `ACRM: POST` 最终仍返回 `GET, HEAD`，浏览器会拦掉后续 POST。本移植版保留放宽后的方法集（非预检响应仍恒为配置列表，与官方一致），使 `/ip/*`、`/cr/*/v2/*` 的浏览器预检真正可用。此处**有意偏离官方**。
+- **回写 URL 与 401 realm 的 origin 推导**：官方直接用 Worker 看到的真实 origin；本移植版按 `X-Forwarded-Proto`（仅接受 `http`/`https`）→ TLS → `http` 的顺序推导。TLS 终止在反代上时**必须**透传 `X-Forwarded-Proto`（见[反向代理与 HTTPS](#反向代理与-https)示例），否则改写出的下载 URL 与 `WWW-Authenticate` 的 realm 会是 `http://`。
 
 ## 支持的平台前缀
 
@@ -514,6 +520,8 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 
 Git/LFS/Docker/AI/Hugging Face 协议请求不受 `ALLOWED_METHODS` 约束（协议白名单自动放宽为 `GET, HEAD, POST, PUT, PATCH, DELETE`），保证 `git push`、`docker push`、AI 聊天补全等带 body 的方法可用。
 
+数值型变量的解析与官方 `parseIntegerAtLeast` 一致（JavaScript `Number()` 语义）：`5`、`5.0`、`1e3`、`0x10`、`0b101`、`08`、`+7` 都能识别，`5.5`（非整数）、`abc`、`Infinity` 或低于下限的值回退默认值。
+
 ### 缓存分级策略
 
 与官方 `cache-policy` 同构，按资源类型自动分级：
@@ -527,7 +535,16 @@ Git/LFS/Docker/AI/Hugging Face 协议请求不受 `ALLOWED_METHODS` 约束（协
 | 旁路 | Git/LFS/Docker/AI/HF 协议、非 GET/HEAD | 不缓存 | `no-store` |
 | 旁路（Vary） | 上游返回 `Vary: *`，或 `Vary` 含 `Origin`/`Cookie`/自定义等客户端可变头 | 不缓存 | `no-store` |
 
-磁盘缓存以 URL 为键，无法像 Cloudflare Cache API 那样按 `Vary` 区分表示；因此对 `Origin` 等客户端可变头敏感的上游响应直接旁路，避免不同来源之间串味。缓存只写入 identity 表示，所以 `Vary: Accept-Encoding`/`User-Agent`/`Accept` 等头不会造成跨客户端串味；旧版本遗留的压缩条目仅会返回给显式声明支持该编码的客户端。
+磁盘缓存以 URL 为键，无法像 Cloudflare Cache API 那样按 `Vary` 区分表示；因此对 `Origin` 等客户端可变头敏感的上游响应直接旁路，避免不同来源之间串味。
+
+缓存键 = 上游 URL + `__xget_origin`（仅 npm 元数据 / Flatpak 描述文件）+ `Accept`（标准请求）+ **编码桶**：
+
+| 桶 | 写入条件 | 读取条件 |
+|----|----------|----------|
+| `identity` | 响应无 `Content-Encoding` | 任意客户端（identity 恒可接受） |
+| `encoded` | 响应带 `Content-Encoding`（gzip/br/deflate） | 仅显式接受该编码的客户端，`Range` 请求跳过 |
+
+因此压缩响应同样入缓存，浏览器/pip/npm 等会发 `Accept-Encoding` 的客户端也能命中；而 identity 客户端永远不会拿到压缩条目，反之亦然。`Vary: Accept-Encoding`/`Accept` 不会造成跨客户端串味（两者都进了键），`Vary` 含其它客户端可变头时仍然整体旁路。
 
 `X-Performance-Metrics` 与官方同构，输出按发生顺序记录的 mark 时间线（毫秒）：`attempt_0`/`attempt_1`… 每次上游尝试、`success` 上游 2xx/206、`client_error` 上游 4xx、`docker_auth_challenge` 进入匿名 token 重试、`cache_hit` 缓存命中、`cache_hit_full_content` Range 请求命中全量缓存、`range_cache_hit_after_full_cache` Range 请求在写入全量缓存后切片命中、`complete` 请求结束。例如 `{"attempt_0":12,"success":143,"complete":143}`。带凭证请求永不缓存，缓存命中同样支持 `Range` 断点切片。
 
@@ -540,6 +557,17 @@ Git/LFS/Docker/AI/Hugging Face 协议请求不受 `ALLOWED_METHODS` 约束（协
 ```
 
 字段：客户端 IP、方法与路径、上游目标、命中平台、上游状态码、尝试次数、上游耗时、总耗时。
+
+缓存与认证失败不会中断响应，但会额外打一行告警（对应官方 `console.warn` 的 `Cache API unavailable` / `Cache put failed` / `Token fetch failed`）：
+
+```
+cache: cannot create shard dir /var/lib/xget/cache/8f: mkdir ...: permission denied
+cache: body write failed, entry dropped: no space left on device
+docker auth: anonymous retry for cr-ghcr abandoned: token service returned 403
+127.0.0.1 GET /npm/foo: cached body unreadable, refetching upstream [npm]
+```
+
+看到这类行说明该请求仍正常返回，只是没有写入缓存或走了合成的 401 挑战——按提示修磁盘权限/容量，或确认 registry 是否允许匿名拉取即可。
 
 ## 鉴权与凭证透传
 
@@ -831,6 +859,8 @@ v2.0.0 发布前以下场景均在真实上游实测通过（40 项集成用例�
 - **新平台**：debian/arch/cran/apache/aosp 可达；fedora `/pub/fedora/linux` 前缀剥离与直路径双形态 200
 - 路径穿越 `..` → `400`；方法白名单外 → `405`
 - 凭证透传（v3.0.0）：带任意 `Authorization` 的请求不再 401，原样到达上游（GitHub 对无效 PAT 返回其自身的 401 语义）；`/healthz` 恒 200
+
+v3.0.8 八轮审查后 mock 回归扩至 69 项（`go test ./...` 全绿，其中 proxy 包 58 项、cache 包 9 项、config 包 2 项），新增 19 项覆盖：`Accept` 转发、浏览器型请求命中磁盘缓存、压缩/identity 编码分桶与互不串味、缓存键按 `Accept` 区分、Docker 流式请求体 401 fail-closed、`/v2/auth` 超时、Range 超限断流中断连接、缓存启动审计丢弃长度漂移条目，第九轮补充的 npm 精简元数据改写、PyPI PEP 691 JSON 索引改写、协商媒体类型判定（`+json`/`+html`/参数）、PyPI 遗留 JSON API 不被改写且保持可缓存，本轮补齐的 `./` 段归一化（含穿越仍 400 的安全回归）、`dropDotSegments` 单元表、`Number()` 语义的数值变量解析、`CACHE_DURATION` 解析优先级，以及并发下 `drop` 不误删新刷新条目、同一过期条目只扣一次容量、并发压测后 body 文件数与侧车数一致（无孤儿泄漏）。
 
 ## 路线图
 
