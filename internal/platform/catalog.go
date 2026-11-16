@@ -259,6 +259,3 @@ func transformJenkinsPath(p string) string {
 
 // IsContainer reports whether the platform is a container registry.
 func IsContainer(key string) bool { return strings.HasPrefix(key, "cr-") }
-
-// IsAIProvider reports whether the platform is an AI inference provider.
-func IsAIProvider(key string) bool { return strings.HasPrefix(key, "ip-") }

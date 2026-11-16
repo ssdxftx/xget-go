@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"xget/internal/cache"
@@ -598,5 +599,72 @@ func TestHomepageRedirectSecurityHeadersByTraits(t *testing.T) {
 	}
 	if plain.Header().Get("Strict-Transport-Security") == "" {
 		t.Fatalf("non-protocol redirects must carry security headers")
+	}
+}
+
+// 19. The detailed error JSON must render HTML characters verbatim, matching
+// JSON.stringify. encoding/json's default HTML escaping ("\u003c" etc.) would
+// make the error contract differ from the official Worker byte-for-byte.
+func TestErrorJSONDoesNotEscapeHTML(t *testing.T) {
+	h := testHandler(t, func() *http.ServeMux {
+		m := http.NewServeMux()
+		m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(500)
+			_, _ = io.WriteString(w, "<html>a & b</html>")
+		})
+		return m
+	}())
+	h.cfg.MaxRetries = 1
+
+	body := doGet(h, "/gist/x", nil).Body.String()
+	if !strings.Contains(body, "<html>a & b</html>") {
+		t.Fatalf("body = %q, want raw HTML characters", body)
+	}
+	if strings.Contains(body, `\u003c`) || strings.Contains(body, `\u0026`) {
+		t.Fatalf("body = %q, must not use encoding/json HTML escaping", body)
+	}
+}
+
+// 20. The HEAD Content-Length probe must hit the same normalized upstream URL
+// as the main request; recomputing from the raw escaped path used to drift
+// onto "/a/./b" instead of the routed "/a/b".
+func TestHEADProbeUsesNormalizedTarget(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	up := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(200) // deliberately no Content-Length
+			return
+		}
+		w.Header().Set("Content-Range", "bytes 0-0/42")
+		w.WriteHeader(http.StatusPartialContent)
+	})
+	h := testHandler(t, http.NewServeMux())
+	overridePlatform(t, "gist", up.URL)
+
+	req := httptest.NewRequest("HEAD", "/gist/a/./b", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if cl := rec.Header().Get("Content-Length"); cl != "42" {
+		t.Fatalf("Content-Length = %q, want 42 from the range probe", cl)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) != 2 {
+		t.Fatalf("upstream hits = %d (%v), want 2 (HEAD + probe)", len(paths), paths)
+	}
+	for _, p := range paths {
+		if p != "/a/b" {
+			t.Fatalf("upstream path = %q, want /a/b (dot segments normalized)", p)
+		}
 	}
 }

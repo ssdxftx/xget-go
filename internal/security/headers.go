@@ -6,6 +6,7 @@
 package security
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -92,6 +93,22 @@ func joinComma(list []string) string {
 // fractional digits and a trailing Z.
 const isoTimestampLayout = "2006-01-02T15:04:05.000Z"
 
+// errorPayload renders the detailed JSON error contract exactly like
+// JSON.stringify upstream: HTML characters are emitted verbatim (encoding/json
+// escapes '<', '>' and '&' by default, which JavaScript does not) and no
+// trailing newline is appended.
+func errorPayload(message string, status int) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(struct {
+		Error     string `json:"error"`
+		Status    int    `json:"status"`
+		Timestamp string `json:"timestamp"`
+	}{Error: message, Status: status, Timestamp: time.Now().UTC().Format(isoTimestampLayout)})
+	return bytes.TrimRight(buf.Bytes(), "\n")
+}
+
 // WriteError emits a standardized error response with security headers,
 // port of createErrorResponse (plain text by default, JSON with details
 // when includeDetails is set).
@@ -100,11 +117,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, message string, status i
 	contentType := "text/plain"
 	if includeDetails {
 		contentType = "application/json"
-		payload, _ = json.Marshal(struct {
-			Error     string `json:"error"`
-			Status    int    `json:"status"`
-			Timestamp string `json:"timestamp"`
-		}{Error: message, Status: status, Timestamp: time.Now().UTC().Format(isoTimestampLayout)})
+		payload = errorPayload(message, status)
 	}
 	w.Header().Set("Content-Type", contentType)
 	// Frame the body explicitly so error responses (e.g. a cached 416) never
@@ -127,12 +140,7 @@ func BuildErrorResponse(message string, status int, includeDetails bool) *http.R
 	ct := "text/plain"
 	if includeDetails {
 		ct = "application/json"
-		payload, _ := json.Marshal(struct {
-			Error     string `json:"error"`
-			Status    int    `json:"status"`
-			Timestamp string `json:"timestamp"`
-		}{Error: message, Status: status, Timestamp: time.Now().UTC().Format(isoTimestampLayout)})
-		body = string(payload)
+		body = string(errorPayload(message, status))
 	}
 	h := http.Header{}
 	h.Set("Content-Type", ct)
@@ -143,23 +151,5 @@ func BuildErrorResponse(message string, status int, includeDetails bool) *http.R
 		StatusCode: status,
 		Header:     h,
 		Body:       io.NopCloser(strings.NewReader(body)),
-	}
-}
-
-// WriteJSONError writes a JSON error body without the wrapping contract
-// (used for synthesized protocol-level errors such as registry 401s).
-func WriteJSONError(w http.ResponseWriter, r *http.Request, status int, headers http.Header, body string) {
-	for k, vs := range headers {
-		for _, v := range vs {
-			w.Header().Add(k, v)
-		}
-	}
-	if w.Header().Get("Content-Type") == "" {
-		w.Header().Set("Content-Type", "application/json")
-	}
-	AddSecurityHeaders(w.Header())
-	w.WriteHeader(status)
-	if r.Method != http.MethodHead {
-		_, _ = fmt.Fprint(w, body)
 	}
 }

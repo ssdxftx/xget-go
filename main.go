@@ -27,7 +27,7 @@ import (
 	"xget/internal/proxy"
 )
 
-var version = "v3.0.8"
+var version = "v3.0.9"
 
 func main() {
 	if len(os.Args) > 1 {

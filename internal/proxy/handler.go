@@ -531,23 +531,20 @@ func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamR
 	}
 
 	// HEAD responses without Content-Length get a Range probe backfill
-	// (port of the HEAD fallback in executeFetch).
+	// (port of the HEAD fallback in executeFetch). The probe targets the exact
+	// upstream URL the main request used, so dot-segment normalization and
+	// registry path rewriting cannot make it drift onto a different resource.
 	if r.Method == http.MethodHead && !up.local && resp.StatusCode >= 200 &&
 		resp.StatusCode < 300 && resp.Header.Get("Content-Length") == "" {
-		effective := rewriteEffectiveForProbe(r)
-		if key2, ok2 := platform.Resolve(effective); ok2 {
-			transformed := platform.TransformPath(effective, key2)
-			if platform.IsContainer(key2) {
-				transformed = platform.NormalizeRegistryApiPath(key2, transformed)
-			}
-			target := platform.Catalog[key2] + transformed
-			if q := r.URL.RawQuery; q != "" {
-				target += "?" + q
-			}
-			hdr.Del("Content-Length")
-			if cl := h.probeHEADContentLength(r.Context(), target, buildHeaders(r, v, passthrough, target, traits, key2), up.deadline); cl != "" {
-				hdr.Set("Content-Length", cl)
-			}
+		probeClient := h.client
+		if traits.Docker {
+			// Registries use manual redirect handling upstream; the HEAD probe
+			// inherits the same redirect mode as the original Docker fetch.
+			probeClient = h.dockerClient
+		}
+		hdr.Del("Content-Length")
+		if cl := h.probeHEADContentLength(r.Context(), probeClient, targetURL, buildHeaders(r, v, passthrough, targetURL, traits, key), up.deadline); cl != "" {
+			hdr.Set("Content-Length", cl)
 		}
 	}
 
@@ -769,19 +766,6 @@ func (h *Handler) emitMetrics(w http.ResponseWriter, r *http.Request, traits Tra
 		return
 	}
 	w.Header().Set("X-Performance-Metrics", mon.json())
-}
-
-// rewriteEffectiveForProbe recomputes the effective (docker-normalized) path
-// used as the probe target for HEAD content-length backfill.
-func rewriteEffectiveForProbe(r *http.Request) string {
-	effective := r.URL.EscapedPath()
-	if strings.HasPrefix(effective, "/v2/cr/") || effective == "/v2/auth" {
-		n, _, _ := normalizeDockerPath(effective)
-		if n != "" {
-			effective = n
-		}
-	}
-	return effective
 }
 
 func clientIP(r *http.Request) string {

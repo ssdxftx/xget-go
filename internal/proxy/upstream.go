@@ -735,7 +735,7 @@ func readErrorBody(resp *http.Response, limit int64) (string, bool) {
 // probeHEADContentLength backfills Content-Length on HEAD responses that
 // lack it, using a single-byte Range probe (port of the HEAD fallback in
 // executeFetch).
-func (h *Handler) probeHEADContentLength(ctx context.Context, targetURL string, headers http.Header, deadline time.Time) string {
+func (h *Handler) probeHEADContentLength(ctx context.Context, client *http.Client, targetURL string, headers http.Header, deadline time.Time) string {
 	// The probe is optional: bound it by the remaining attempt budget so a
 	// HEAD request cannot take 2x TIMEOUT_SECONDS (main fetch + probe).
 	remaining := time.Until(deadline)
@@ -755,7 +755,10 @@ func (h *Handler) probeHEADContentLength(ctx context.Context, targetURL string, 
 		return ""
 	}
 	req.Header = hdr
-	resp, err := h.client.Do(req)
+	if client == nil {
+		client = h.client
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return ""
 	}

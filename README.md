@@ -4,7 +4,7 @@
 
 Xget-Go 将 Xget 的核心加速能力编译为一个 **约 6 MB 的静态单文件**：不依赖 Node.js、workerd 或任何运行时，拷贝到服务器即可运行。它为代码托管平台、AI 模型仓库、包管理器和容器镜像仓库提供统一的下载/拉取加速入口，**URL 结构与官方 Xget 完全同构**，客户端配置可直接沿用官方生态的既有约定。
 
-当前版本：**v3.0.8**（对齐上游 `1ce9645`）。
+当前版本：**v3.0.9**（对齐上游 `1ce9645`）。
 
 核心亮点：
 
@@ -67,6 +67,8 @@ v3.0.6 完成第六轮审计与修复，重点在自研磁盘缓存与运行时�
 v3.0.7 修复第七轮审计发现的编码协商问题：标准请求此前固定向上游请求 `gzip, deflate, br` 并把压缩体原样转发，导致显式声明 `Accept-Encoding: identity` 的客户端仍收到 gzip 字节，且磁盘缓存会把压缩表示命中给不支持该编码的客户端；现在按客户端 `Accept-Encoding` 向上游协商（缺省 `identity`），磁盘缓存只写入 identity 表示，命中时校验编码兼容性，旧压缩条目仅返回给显式支持该编码的客户端。同时为非协议 304 补回安全响应头、让 HEAD 长度探测与 Docker 重定向/匿名 token 重试复用同一个 attempt 截止时间、把不可变制品判定改为解析目标 URL 的 path、对齐 registry token 空字符串语义，并修正 README 的 AI 推理数量（29 家）与 `.gitignore` 的默认缓存目录。
 v3.0.8 修复第八轮审查发现的 5 处缺陷：标准请求此前**完全不转发客户端 `Accept`**（官方 `createFetchOptions` 特意转发并注明 registry 需要内容协商），导致 npm 拿不到 corgi 精简元数据、PyPI JSON 索引降级为 HTML——现已转发并纳入缓存键；v3.0.7 的编码协商使**压缩响应永不入缓存**，而浏览器/pip/npm/maven 都会发 `Accept-Encoding`，磁盘缓存对这批客户端命中率趋近于零——现改为按编码桶分键（identity / encoded），压缩条目只返回给显式接受该编码的客户端；Docker 401 匿名重试在请求体超过 1 MiB（流式单发）时会**静默丢体重发**，现改为与官方一致的 fail-closed（返回指向本实例的合成 401）；`/v2/auth` 登录链的 registry 探测与 token 交换**未受 `TIMEOUT_SECONDS` 约束**，上游挂起会永久阻塞，现与其它出站请求共用同一超时预算；Range 全量落盘的超限回退分支在上游断流时会返回 `200` + 完整 `Content-Length` 的截断响应，现在提交状态码前失败返回纯文本 500、提交后失败则以 `http.ErrAbortHandler` 中断连接（客户端得到明确的重置而非静默短包）；第九轮与上游源码复核又发现，转发 `Accept` 会让上游返回**协商后的媒体类型**，而官方的改写门槛只认字面量 `application/json` / `text/html`——npm 精简元数据（`application/vnd.npm.install-v1+json`，`npm install` 的默认请求）与 PyPI PEP 691 索引（`application/vnd.pypi.simple.v1+json`）因此**整篇漏改写**，返回体里的下载 URL 直指 `registry.npmjs.org` / `files.pythonhosted.org`，安装请求全部绕过本实例，现按 JSON/HTML 语义匹配（含 `+json`、`+html` 后缀与 `;charset` 参数）修复，且 JSON 放宽只作用于 PyPI 的 simple 索引（`/pypi/pypi/<pkg>/json` 这类遗留 JSON API 仍按官方行为不改写、按 `CACHE_DURATION` 缓存）。同时清理：`CacheControlValue` 改用策略字段而非硬编码 TTL、缓存启动审计校验 body 文件长度、移除 `regexpMustMatch` 死参数与 `localTextResult` 未用参数、systemd 单元改用 `CACHE_DURATION`、`build.sh` 不再回落到开发者本机 Go 路径；并按复核清单补齐三处与官方仍有差距的细节：`./` 点段在进入处理器前按 WHATWG 规则消解（`..` 仍拒绝，安全语义不变）、数值型环境变量改用官方 `Number()` 语义解析（`5.0`/`1e3`/`0x10` 不再被误判为非法而回退默认值）、缓存与匿名 token 的失败路径补上官方 `console.warn` 等价的告警日志（响应不受影响，仅提升可运维性）；另外在并发压测中挖出并修掉一处磁盘缓存竞态：`Get` 判定"body 缺失"后调用的 `drop` 会无条件删除侧车，若同一 URL 的刷新恰好在这期间完成，被删掉的就是**新**侧车——条目凭空消失、新 body 永久成为孤儿、容量统计被多减（缓存可突破 `CACHE_MAX_MB`），现改为在提交锁内重读侧车并校验 size 与 body 路径一致才删除，同时消灭了"两个读者各扣一次容量"的重复扣减。新增 19 项回归测试锁死上述契约。
 
+v3.0.9 完成第十轮源码复核（对照上游 `1ce9645` 逐文件重比），修正 2 处可观测偏差并清理死代码：错误 JSON 契约改用 `SetEscapeHTML(false)` 并去掉编码器追加的换行，`<`、`>`、`&` 不再被转成 `\u003c`/`\u003e`/`\u0026`，与官方 `JSON.stringify` 逐字节一致；HEAD 长度探测改为复用主请求算出的 `targetURL` 与平台键（此前从原始 `EscapedPath` 重新解析并重复 registry 归一，`./` 点段与 `/v2` 归一一旦不一致就会探测到不同资源），Docker HEAD 探测同时改用不跟随重定向的 client，与主请求的重定向语义保持一致；移除未使用的 `security.WriteJSONError` 与 `platform.IsAIProvider`。新增 2 项回归（错误 JSON 不转义 HTML、HEAD 探测使用归一化目标），测试总数 69 → 71。
+
 
 | 能力 | 官方版 (Workers) | 本移植版 |
 |------|-----------------|----------|
@@ -98,6 +100,9 @@ v3.0.8 修复第八轮审查发现的 5 处缺陷：标准请求此前**完全�
 - **HEAD + 可改写平台**：官方对 HEAD 响应也会执行改写，`response.text()` 为空导致 `Content-Length: 0`；本移植版跳过 HEAD 改写，保留上游长度，避免把真实长度抹成 0。
 - **预检响应的 `Access-Control-Allow-Methods`**：官方在预检分支写入协议放宽后的方法集（`POST`/`PUT`/`PATCH` 等），但收尾的 `addCorsHeaders` 会把它覆盖回配置列表（默认 `GET, HEAD`），实测 `OPTIONS /ip/openai/...` 的 `ACRM: POST` 最终仍返回 `GET, HEAD`，浏览器会拦掉后续 POST。本移植版保留放宽后的方法集（非预检响应仍恒为配置列表，与官方一致），使 `/ip/*`、`/cr/*/v2/*` 的浏览器预检真正可用。此处**有意偏离官方**。
 - **回写 URL 与 401 realm 的 origin 推导**：官方直接用 Worker 看到的真实 origin；本移植版按 `X-Forwarded-Proto`（仅接受 `http`/`https`）→ TLS → `http` 的顺序推导。TLS 终止在反代上时**必须**透传 `X-Forwarded-Proto`（见[反向代理与 HTTPS](#反向代理与-https)示例），否则改写出的下载 URL 与 `WWW-Authenticate` 的 realm 会是 `http://`。
+- **HEAD 长度探测时机**：官方在首跳响应上探测（跟随 registry 重定向之前），本移植版在最终响应上探测（重定向之后）。仅当 Docker HEAD 首跳为 `3xx`、末端响应又缺 `Content-Length` 时，本移植版会额外做一次探测回填，结果只会更完整。
+- **`MAX_PATH_LENGTH` 计量单位**：官方按 UTF-16 码元计长，本移植版按 UTF-8 字节计长。纯 ASCII 路径完全一致，仅非 ASCII 长路径的 `414` 边界不同。
+- **数值环境变量上限**：官方 `Number()` 无上界，本移植版额外限制为 `≤ 2147483647`（`int32`），超出范围按无效值回退默认，避免超大值在 `time.Duration` 计算中溢出。
 
 ## 支持的平台前缀
 
@@ -520,7 +525,7 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 
 Git/LFS/Docker/AI/Hugging Face 协议请求不受 `ALLOWED_METHODS` 约束（协议白名单自动放宽为 `GET, HEAD, POST, PUT, PATCH, DELETE`），保证 `git push`、`docker push`、AI 聊天补全等带 body 的方法可用。
 
-数值型变量的解析与官方 `parseIntegerAtLeast` 一致（JavaScript `Number()` 语义）：`5`、`5.0`、`1e3`、`0x10`、`0b101`、`08`、`+7` 都能识别，`5.5`（非整数）、`abc`、`Infinity` 或低于下限的值回退默认值。
+数值型变量的解析与官方 `parseIntegerAtLeast` 一致（JavaScript `Number()` 语义）：`5`、`5.0`、`1e3`、`0x10`、`0b101`、`08`、`+7` 都能识别，`5.5`（非整数）、`abc`、`Infinity` 或低于下限的值回退默认值；上界为 `2147483647`（超出按无效值回退默认，防止 `time.Duration` 溢出）。
 
 ### 缓存分级策略
 
@@ -860,7 +865,7 @@ v2.0.0 发布前以下场景均在真实上游实测通过（40 项集成用例�
 - 路径穿越 `..` → `400`；方法白名单外 → `405`
 - 凭证透传（v3.0.0）：带任意 `Authorization` 的请求不再 401，原样到达上游（GitHub 对无效 PAT 返回其自身的 401 语义）；`/healthz` 恒 200
 
-v3.0.8 八轮审查后 mock 回归扩至 69 项（`go test ./...` 全绿，其中 proxy 包 58 项、cache 包 9 项、config 包 2 项），新增 19 项覆盖：`Accept` 转发、浏览器型请求命中磁盘缓存、压缩/identity 编码分桶与互不串味、缓存键按 `Accept` 区分、Docker 流式请求体 401 fail-closed、`/v2/auth` 超时、Range 超限断流中断连接、缓存启动审计丢弃长度漂移条目，第九轮补充的 npm 精简元数据改写、PyPI PEP 691 JSON 索引改写、协商媒体类型判定（`+json`/`+html`/参数）、PyPI 遗留 JSON API 不被改写且保持可缓存，本轮补齐的 `./` 段归一化（含穿越仍 400 的安全回归）、`dropDotSegments` 单元表、`Number()` 语义的数值变量解析、`CACHE_DURATION` 解析优先级，以及并发下 `drop` 不误删新刷新条目、同一过期条目只扣一次容量、并发压测后 body 文件数与侧车数一致（无孤儿泄漏）。
+v3.0.8 八轮审查后 mock 回归扩至 71 项（`go test ./...` 全绿，其中 proxy 包 60 项、cache 包 9 项、config 包 2 项），新增 19 项覆盖：`Accept` 转发、浏览器型请求命中磁盘缓存、压缩/identity 编码分桶与互不串味、缓存键按 `Accept` 区分、Docker 流式请求体 401 fail-closed、`/v2/auth` 超时、Range 超限断流中断连接、缓存启动审计丢弃长度漂移条目，第九轮补充的 npm 精简元数据改写、PyPI PEP 691 JSON 索引改写、协商媒体类型判定（`+json`/`+html`/参数）、PyPI 遗留 JSON API 不被改写且保持可缓存，本轮补齐的 `./` 段归一化（含穿越仍 400 的安全回归）、`dropDotSegments` 单元表、`Number()` 语义的数值变量解析、`CACHE_DURATION` 解析优先级，以及并发下 `drop` 不误删新刷新条目、同一过期条目只扣一次容量、并发压测后 body 文件数与侧车数一致（无孤儿泄漏）。v3.0.9 十轮复核后再补 2 项（错误 JSON 不转义 HTML、HEAD 探测使用归一化目标），总计 71 项。
 
 ## 路线图
 
