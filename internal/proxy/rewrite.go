@@ -13,7 +13,7 @@ import (
 
 var (
 	rePyPIFileHost  = regexp.MustCompile(`https://files\.pythonhosted\.org`)
-	reNpmRegistry   = regexp.MustCompile(`https://registry\.npmjs\.org/([^/"]+)`)
+	reNpmRegistry   = regexp.MustCompile(`https://registry\.npmjs\.org/([^/]+)`)
 	reFlathubRepo   = regexp.MustCompile(`https://(?:dl\.)?flathub\.org/repo/`)
 	reFlatpakRefExt = regexp.MustCompile(`(?i)\.(flatpakrepo|flatpakref)$`)
 )

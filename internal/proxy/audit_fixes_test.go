@@ -321,3 +321,84 @@ func TestAuditDropsTruncatedBody(t *testing.T) {
 		t.Fatalf("truncated entry survived the audit (size %d)", got.Size)
 	}
 }
+
+// 10. A streamed (oversized) passthrough body must keep the client's
+// Content-Length instead of being silently downgraded to chunked encoding:
+// Go's Transport ignores a copied Content-Length header when req.ContentLength
+// is unset, which would break upstreams that require a fixed length (git push,
+// registry blob uploads).
+func TestStreamedPassthroughBodyKeepsContentLength(t *testing.T) {
+	var gotLen int64
+	up := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		gotLen = r.ContentLength
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	h := testHandler(t, http.NewServeMux())
+	overridePlatform(t, "gist", up.URL)
+
+	payload := bytes.Repeat([]byte("A"), maxBodyBuffer+1024) // streamed, not buffered
+	req := httptest.NewRequest("POST", "/gist/repo.git/git-receive-pack", bytes.NewReader(payload))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if gotLen != int64(len(payload)) {
+		t.Fatalf("upstream ContentLength = %d, want %d (chunked upload?)", gotLen, len(payload))
+	}
+}
+
+// 11. The preflight method whitelist is recomputed from the URL only, exactly
+// like the official `new Request(request.url, {method})`: header-driven protocol
+// traits must not widen it, while path-driven protocol traits still do.
+func TestPreflightMethodWhitelistUsesPathOnlyTraits(t *testing.T) {
+	h := testHandler(t, http.NewServeMux())
+
+	// A git-looking User-Agent must NOT make /gist: POST stays disallowed.
+	req := httptest.NewRequest("OPTIONS", "/gist/x", nil)
+	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("User-Agent", "git/2.34.1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("header-driven git trait widened the preflight: status = %d, want 405", rec.Code)
+	}
+
+	// A path-driven protocol prefix (/ip/) still widens POST.
+	req = httptest.NewRequest("OPTIONS", "/ip/openai/v1/chat/completions", nil)
+	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("path-driven AI trait did not widen the preflight: status = %d, want 204", rec.Code)
+	}
+	if am := rec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(am, "POST") {
+		t.Fatalf("Access-Control-Allow-Methods = %q, want POST", am)
+	}
+}
+
+// 12. The upstream error body is embedded in full, like the official
+// finalizeErrorResponse's response.text(); it must not be truncated.
+func TestErrorBodyIsNotTruncated(t *testing.T) {
+	tail := "TAIL-MARKER-END"
+	body := strings.Repeat("x", 96<<10) + tail
+	up := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, body)
+	})
+	h := testHandler(t, http.NewServeMux())
+	overridePlatform(t, "gist", up.URL)
+
+	rec := doGet(h, "/gist/boom", nil)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), tail) {
+		t.Fatalf("error body was truncated at %d bytes (tail marker missing)", rec.Body.Len())
+	}
+}

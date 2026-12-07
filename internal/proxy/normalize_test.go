@@ -55,12 +55,19 @@ func TestDropDotSegments(t *testing.T) {
 		{"/.", "/"},
 		{"/./", "/"},
 		{"/a/./b", "/a/b"},
-		{"/a/b/.", "/a/b"},
+		{"/a/b/.", "/a/b/"}, // trailing single-dot keeps the slash (WHATWG)
+		{"/a/b/.//", "/a/b//"},
 		{"/a/././b", "/a/b"},
+		{"/a/%2e/b", "/a/b"},    // percent-encoded single dot
+		{"/a/%2E/b", "/a/b"},    // ... case-insensitive
+		{"/a/%2e", "/a/"},       // trailing encoded single dot
+		{"/gh/a\\b", "/gh/a/b"}, // literal backslash is a separator
+		{"/gh\\a\\b", "/gh/a/b"},
 		{"/a/b", "/a/b"},
 		{"/a//b", "/a//b"},   // empty segments are preserved (WHATWG keeps them)
 		{"/a/..b", "/a/..b"}, // not a dot segment
 		{"/a/../b", "/a/../b"},
+		{"/a/%2e%2e/b", "/a/%2e%2e/b"}, // double dot kept for 400 rejection
 	}
 	for _, tc := range cases {
 		if got := dropDotSegments(tc.in); got != tc.want {

@@ -92,7 +92,19 @@ func (c *cancelBody) Close() error {
 type bodyProvider struct {
 	buf      []byte        // nil when bodyless
 	stream   io.ReadCloser // single-shot body (oversized), first attempt only
+	length   int64         // total body length, or -1 when the client used chunked
 	replayOK bool
+}
+
+// contentLength returns the body length to advertise upstream, or 0 when it is
+// unknown. A streamed (oversized) body still has a known length when the client
+// sent Content-Length; forwarding it keeps the original framing instead of
+// silently switching the request to chunked encoding.
+func (b *bodyProvider) contentLength() int64 {
+	if b == nil || b.length <= 0 {
+		return 0
+	}
+	return b.length
 }
 
 func (b *bodyProvider) get() (io.ReadCloser, bool) {
@@ -137,11 +149,14 @@ func captureBody(r *http.Request) (*bodyProvider, error) {
 	}
 	if len(buf) > maxBodyBuffer {
 		// Oversized: single-shot. Re-attach the already-read prefix plus the
-		// remainder of the original stream.
+		// remainder of the original stream. Keep the client's Content-Length
+		// (when it sent one): Go's Transport ignores a copied Content-Length
+		// header unless req.ContentLength is set, and would otherwise downgrade
+		// the upload to chunked encoding.
 		once := io.NopCloser(io.MultiReader(bytes.NewReader(buf), r.Body))
-		return &bodyProvider{stream: once}, nil
+		return &bodyProvider{stream: once, length: r.ContentLength}, nil
 	}
-	return &bodyProvider{buf: buf}, nil
+	return &bodyProvider{buf: buf, length: int64(len(buf))}, nil
 }
 
 // configureGitDefaults ports configureGitHeaders: fills in protocol-required
@@ -313,8 +328,8 @@ func (h *Handler) fetchUpstream(in *http.Request, v *view, targetURL string, tra
 		if err != nil {
 			return localTextResult("Invalid upstream request", http.StatusBadRequest)
 		}
-		if bodyRc != nil && body != nil && body.buf != nil {
-			req.ContentLength = int64(len(body.buf))
+		if bodyRc != nil {
+			req.ContentLength = body.contentLength()
 		}
 		req.Header = buildHeaders(in, v, passthrough, targetURL, traits, key).Clone()
 
@@ -496,8 +511,8 @@ func (h *Handler) followDockerRedirect(ctx context.Context, resp *http.Response,
 	if err != nil {
 		return nil, true
 	}
-	if bodyRc != nil && body != nil && body.buf != nil {
-		req.ContentLength = int64(len(body.buf))
+	if bodyRc != nil {
+		req.ContentLength = body.contentLength()
 	}
 	req.Header = hdr
 
@@ -616,8 +631,8 @@ func (h *Handler) dockerAnonymousRetry(ctx context.Context, deadline time.Time, 
 	if err != nil {
 		return deny(fmt.Sprintf("invalid retry request: %v", err))
 	}
-	if bodyRc != nil && body != nil && body.buf != nil {
-		req.ContentLength = int64(len(body.buf))
+	if bodyRc != nil {
+		req.ContentLength = body.contentLength()
 	}
 	req.Header = hdr
 
@@ -693,16 +708,19 @@ func readRegistryToken(r io.Reader) string {
 	return ""
 }
 
-// readErrorBody reads an upstream error body and decodes gzip/deflate content
-// encodings before the text is embedded in the JSON error contract. Go's
-// Transport does not auto-decompress when the caller sets Accept-Encoding, so
-// without this step a compressed error page becomes binary garbage. The second
-// return value reports whether decoding was applied.
-func readErrorBody(resp *http.Response, limit int64) (string, bool) {
+// readErrorBody reads the complete upstream error body and decodes gzip/deflate
+// content encodings before the text is embedded in the JSON error contract.
+// This mirrors the official finalizeErrorResponse, which reads the full body
+// through response.text(); truncating it would make the JSON "error" field
+// differ from the official output for large error pages. Go's Transport does
+// not auto-decompress when the caller sets Accept-Encoding, so without the
+// decode step a compressed error page becomes binary garbage. The second return
+// value reports whether decoding was applied.
+func readErrorBody(resp *http.Response) (string, bool) {
 	if resp == nil || resp.Body == nil {
 		return "", false
 	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, limit))
+	raw, _ := io.ReadAll(resp.Body)
 	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
 	switch enc {
 	case "", "identity":
@@ -710,20 +728,20 @@ func readErrorBody(resp *http.Response, limit int64) (string, bool) {
 	case "gzip", "x-gzip":
 		if zr, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
 			defer zr.Close()
-			if dec, err := io.ReadAll(io.LimitReader(zr, limit)); err == nil {
+			if dec, err := io.ReadAll(zr); err == nil {
 				return string(dec), true
 			}
 		}
 	case "deflate":
 		if zr, err := zlib.NewReader(bytes.NewReader(raw)); err == nil {
 			defer zr.Close()
-			if dec, err := io.ReadAll(io.LimitReader(zr, limit)); err == nil {
+			if dec, err := io.ReadAll(zr); err == nil {
 				return string(dec), true
 			}
 		}
 		fr := flate.NewReader(bytes.NewReader(raw))
 		defer fr.Close()
-		if dec, err := io.ReadAll(io.LimitReader(fr, limit)); err == nil {
+		if dec, err := io.ReadAll(fr); err == nil {
 			return string(dec), true
 		}
 	}

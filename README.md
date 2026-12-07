@@ -4,7 +4,7 @@
 
 Xget-Go 将 Xget 的核心加速能力编译为一个 **约 6 MB 的静态单文件**：不依赖 Node.js、workerd 或任何运行时，拷贝到服务器即可运行。它为代码托管平台、AI 模型仓库、包管理器和容器镜像仓库提供统一的下载/拉取加速入口，**URL 结构与官方 Xget 完全同构**，客户端配置可直接沿用官方生态的既有约定。
 
-当前版本：**v3.0.9**（对齐上游 `1ce9645`）。
+当前版本：**v3.0.10**（对齐上游 `1ce9645`）。
 
 核心亮点：
 
@@ -69,6 +69,8 @@ v3.0.8 修复第八轮审查发现的 5 处缺陷：标准请求此前**完全�
 
 v3.0.9 完成第十轮源码复核（对照上游 `1ce9645` 逐文件重比），修正 2 处可观测偏差并清理死代码：错误 JSON 契约改用 `SetEscapeHTML(false)` 并去掉编码器追加的换行，`<`、`>`、`&` 不再被转成 `\u003c`/`\u003e`/`\u0026`，与官方 `JSON.stringify` 逐字节一致；HEAD 长度探测改为复用主请求算出的 `targetURL` 与平台键（此前从原始 `EscapedPath` 重新解析并重复 registry 归一，`./` 点段与 `/v2` 归一一旦不一致就会探测到不同资源），Docker HEAD 探测同时改用不跟随重定向的 client，与主请求的重定向语义保持一致；移除未使用的 `security.WriteJSONError` 与 `platform.IsAIProvider`。新增 2 项回归（错误 JSON 不转义 HTML、HEAD 探测使用归一化目标），测试总数 69 → 71。
 
+v3.0.10 完成第十一轮对齐复核（再次对照上游 `1ce9645`），修正 5 处移植偏差：**大请求体透传丢失 `Content-Length`**——超过 1 MiB 的请求体走单发流式分支时未设置 `req.ContentLength`，Go Transport 会丢弃透传的 `Content-Length` 头并改用 chunked，影响 git push、registry blob 上传等要求固定长度的上游；现按客户端原始长度回填 `ContentLength`（含 Docker 重定向与匿名重试路径），未知长度（chunked 客户端）仍保持 chunked。**URL 点段归一化补齐 WHATWG 语义**：字面反斜杠按 `/` 处理、`%2e`（大小写）单点段折叠、尾部 `/.` 保留目录斜杠（`/a/b/.` → `/a/b/`），`..`/`%2e%2e` 仍按安全策略拒绝。**CORS 预检的方法白名单**改为与官方一致：按 URL（路径 + 查询）重建请求再判定，`User-Agent`/`Accept` 等头不再把 Git/Docker 特征带进预检。**上游错误体不再截断**：`readErrorBody` 读取完整响应（官方 `response.text()` 语义），大错误页的 JSON `error` 字段与官方逐字一致。npm 改写正则改回官方 `[^/]+`（去除多余的双引号排除）。新增 3 项回归（流式请求体 Content-Length、预检仅按路径判定、错误体不截断），测试总数 71 → 74。
+
 
 | 能力 | 官方版 (Workers) | 本移植版 |
 |------|-----------------|----------|
@@ -92,7 +94,7 @@ v3.0.9 完成第十轮源码复核（对照上游 `1ce9645` 逐文件重比）�
 
 其余运行时层差异（官方源码语义已对齐，差异来自 Go 标准库与 Cloudflare Workers 运行时的能力边界）：
 
-- **URL 点段归一化**：`./` 段在进入处理器前按 WHATWG 规则消解（`/gh/a/./b` → `/gh/a/b`，与官方一致，缓存键与改写判定同样基于消解后的路径）。`..` / `%2e%2e` 则**刻意不做解析**：按官方 `validateRequest` 的原始路径检查返回 400 `Invalid path`，而 Cloudflare/Node 会在请求进入 Worker 之前就把 `/gh/../etc/passwd`、`/gh/%2e%2e/etc/passwd` 归一化为 `/etc/passwd`（官方因此落到 302 首页）。解析穿越会让 `..` 逃出平台前缀，本移植版选择拒绝；官方测试也只要求明文 `..` 不得 500、编码穿越必须 400。
+- **URL 点段归一化**：进入处理器前按 WHATWG 规则消解：`./` 与 `%2e`（大小写）单点段折叠（`/gh/a/./b`、`/gh/a/%2e/b` → `/gh/a/b`）、尾部 `/.` 保留目录斜杠（`/a/b/.` → `/a/b/`）、字面反斜杠按 `/` 处理（`/gh/a\b` → `/gh/a/b`），缓存键与改写判定同样基于消解后的路径。`..` / `%2e%2e` 则**刻意不做解析**：按官方 `validateRequest` 的原始路径检查返回 400 `Invalid path`，而 Cloudflare/Node 会在请求进入 Worker 之前就把 `/gh/../etc/passwd`、`/gh/%2e%2e/etc/passwd` 归一化为 `/etc/passwd`（官方因此落到 302 首页）。解析穿越会让 `..` 逃出平台前缀，本移植版选择拒绝；官方测试也只要求明文 `..` 不得 500、编码穿越必须 400。
 - **`Accept-Encoding`**：标准请求按客户端 `Accept-Encoding` 向上游协商（缺省 `identity`），压缩体与 `Content-Encoding` 原样转发，客户端只会收到自己声明支持的编码。可改写平台（PyPI 索引 / npm 元数据 / Flatpak 描述文件）与带 `Range` 的请求强制 `identity`：前者保证改写基于明文（Go 标准库没有 brotli 解码器），后者避免压缩体被按字节切片。磁盘缓存按**编码桶**分键（`identity` / `encoded`），压缩条目只返回给显式接受该编码的客户端（见[缓存分级策略](#缓存分级策略)）。
 - **`Accept`**：与官方 `createFetchOptions` 一致，标准请求会把客户端 `Accept` 转发上游（npm 的 corgi 精简元数据、PyPI 的 PEP 691 JSON 索引都依赖它做内容协商），并纳入缓存键参与分桶，避免不同表示串味。
 - **改写门槛按协商后的媒体类型判定**：转发 `Accept` 后上游会返回 `application/vnd.npm.install-v1+json`（npm 精简元数据）与 `application/vnd.pypi.simple.v1+json` / `+html`（PEP 691 索引），官方 `shouldRewriteTextResponse` 只匹配字面量 `application/json` / `text/html`，这几种表示会**整篇漏改写**（下载 URL 直指上游、绕过本实例）。本移植版按 JSON/HTML 语义匹配（含 `+json`、`+html` 后缀与 `;charset` 参数），因此 `npm install`、`pip install` 的默认请求同样改写。JSON 放宽**只作用于 PyPI 的 simple 索引**（`/pypi/simple/*`）：`/pypi/pypi/<pkg>/json` 这类遗留 JSON API 保持官方行为（不改写、按 `CACHE_DURATION` 缓存），否则会连带把它降级成 `no-store`。此处**有意偏离官方**：官方该缺陷自 #359 转发 `Accept` 起即可触发。

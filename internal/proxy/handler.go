@@ -226,7 +226,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions && r.Header.Get("Origin") != "" &&
 		r.Header.Get("Access-Control-Request-Method") != "" {
 		requested := r.Header.Get("Access-Control-Request-Method")
-		allowed := h.methodAllowed(traits)
+		// The official preflight recomputes the method whitelist from a
+		// synthetic Request built from the URL only (no headers), so header-
+		// driven protocol detection (Git User-Agent, Docker Accept, ...) must
+		// not widen the list. Path/query-only detection is reproduced here;
+		// the real traits still gate the performance header below.
+		preflightTraits := Detect(&view{Path: v.Path, Query: v.Query})
+		allowed := h.methodAllowed(preflightTraits)
 		if !methodAllowed(requested, allowed) {
 			localError(traits, "Method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -479,8 +485,8 @@ func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamR
 		switch {
 		case traits.Docker && resp.StatusCode == http.StatusUnauthorized:
 			if resp.Header.Get("WWW-Authenticate") == "" {
-				text, decoded := readErrorBody(resp, 64<<10)
-				resp.Body.Close() // fully consumed up to the cap; drop the rest
+				text, decoded := readErrorBody(resp)
+				resp.Body.Close() // fully consumed to EOF
 				if resp.Header.Get("Content-Type") == "application/json" &&
 					strings.Contains(text, "UNAUTHORIZED") {
 					// Registry's own JSON error: relay a valid (decoded) body.
@@ -499,7 +505,7 @@ func (h *Handler) finalize(w http.ResponseWriter, r *http.Request, up *upstreamR
 		case traits.Git || traits.GitLFS || traits.AI || traits.HF:
 			// Protocol errors relay raw (official early return).
 		default:
-			text, _ := readErrorBody(resp, 64<<10)
+			text, _ := readErrorBody(resp)
 			resp.Body.Close()
 			resp = security.BuildErrorResponse(
 				fmt.Sprintf("Upstream server error (%d): %s", resp.StatusCode, text),

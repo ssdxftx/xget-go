@@ -24,7 +24,7 @@ type view struct {
 
 func newView(r *http.Request) *view {
 	return &view{
-		Path:        dropDotSegments(r.URL.EscapedPath()),
+		Path:        dropDotSegments(rawRequestPath(r.URL)),
 		RawPath:     r.URL.RawPath,
 		Query:       r.URL.Query(),
 		UserAgent:   r.Header.Get("User-Agent"),
@@ -33,19 +33,46 @@ func newView(r *http.Request) *view {
 	}
 }
 
-// dropDotSegments removes "." path segments, mirroring the WHATWG URL
-// normalization the Workers runtime performs before the official handler runs
-// ("/gh/a/./b" reaches it as "/gh/a/b"). ".." is deliberately left untouched:
+// rawRequestPath returns the path as the client encoded it. Go's EscapedPath
+// re-encodes a literal backslash as "%5C", but WHATWG URL parsing — what the
+// Workers runtime applies before the official handler — treats "\" as a path
+// separator. Only that case needs the raw form; every other path keeps
+// EscapedPath so unsafe characters stay percent-encoded.
+func rawRequestPath(u *url.URL) string {
+	if u.RawPath != "" && strings.Contains(u.RawPath, `\`) {
+		return u.RawPath
+	}
+	return u.EscapedPath()
+}
+
+// dropDotSegments applies the WHATWG path normalization the Workers runtime
+// performs before the official handler runs:
+//   - a literal "\" is a path separator, so "/gh/a\b" reaches the handler as
+//     "/gh/a/b";
+//   - single-dot segments are removed, including the percent-encoded form
+//     "%2e" (case-insensitive): "/gh/a/./b" and "/gh/a/%2e/b" both become
+//     "/gh/a/b";
+//   - a trailing single-dot segment resolves to a directory and keeps the
+//     trailing slash ("/a/b/." -> "/a/b/").
+//
+// ".." (and its encoded spellings) is deliberately left untouched:
 // hasPathTraversal rejects it with a 400 instead of resolving it outside the
 // requested prefix, which is the documented safer deviation.
 func dropDotSegments(path string) string {
-	if !strings.Contains(path, "/.") {
+	path = strings.ReplaceAll(path, `\`, "/")
+	if !strings.Contains(path, "/.") &&
+		!strings.Contains(path, "%2e") && !strings.Contains(path, "%2E") {
 		return path
 	}
 	parts := strings.Split(path, "/")
 	out := make([]string, 0, len(parts))
-	for _, seg := range parts {
-		if seg == "." {
+	for i, seg := range parts {
+		if seg == "." || strings.EqualFold(seg, "%2e") {
+			// WHATWG appends an empty segment when a single-dot segment is the
+			// last one, which is what keeps the trailing slash in "/a/b/.".
+			if i == len(parts)-1 {
+				out = append(out, "")
+			}
 			continue
 		}
 		out = append(out, seg)

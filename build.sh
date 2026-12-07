@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="${1:-v3.0.9}"
+VERSION="${1:-v3.0.10}"
 GO="${GO:-go}"
 command -v "$GO" >/dev/null 2>&1 || {
   echo "error: Go toolchain not found; set GO=/path/to/go or add go to PATH" >&2
